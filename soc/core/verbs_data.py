@@ -389,6 +389,116 @@ def _wind_board_lines(cfg, board, scanned_rows=None, unknown_ts=None):
     return lines
 
 
+def _wind_topic_lines(topics, order_id=None):
+    """The open wind_topic order's board, rendered like `_wind_board_lines`:
+    keyword / 則數 / 作者 / 板 / 倍數 / 升溫 / declared symbols, then sample
+    ids for rising topics a reader can trace. Numbers only."""
+    rows = []
+    for t in topics or []:
+        if not isinstance(t, dict):
+            continue
+        rows.append({
+            "話題": t.get("keyword"), "則數": t.get("events_n"),
+            "作者": t.get("authors_n"), "板": t.get("containers_n"),
+            "倍數": ("無基線" if t.get("no_baseline")
+                     or t.get("ratio") is None else t.get("ratio")),
+            "升溫": "是" if t.get("rising") else "",
+            "symbols": ", ".join(str(s) for s in (t.get("symbols") or []))})
+    lines = [f"話題（開着的 wind_topic 工作單 #{order_id}）:" if order_id
+             else "話題:"]
+    lines.append(fmt_table(rows) if rows else "（沒有開着的話題工作單）")
+    for t in topics or []:
+        if isinstance(t, dict) and t.get("rising") and t.get("samples"):
+            lines.append("  樣本: " + " ".join(f"e{i}"
+                                               for i in t["samples"][:3])
+                         + f"  (`@PROG@ trace e{t['samples'][0]}` 看原文)")
+    return lines
+
+
+def _wind_holding_rows(cfg, st, board, effective_norms):
+    """[[wind.holding]] joined to the board by normalized symbol (pure
+    display — the holding table itself decides nothing). A holding outside
+    the effective watch list has no observation to show, however it got
+    there; one inside it but never scanned says 尚無掃描資料, not zeros."""
+    holdings = (cfg.wind.get("holding") or []) \
+        if isinstance(getattr(cfg, "wind", None), dict) else []
+    by_norm = {}
+    for r in board or []:
+        if isinstance(r, dict) and r.get("symbol"):
+            by_norm.setdefault(wind.normalize_text(r.get("symbol")), r)
+    try:                                    # today ledger fills unscanned gaps
+        for r in st.wind_observations(since_day=st.today_str()) or []:
+            if isinstance(r, dict) and r.get("symbol"):
+                key = wind.normalize_text(r.get("symbol"))
+                if key not in by_norm:
+                    by_norm[key] = {**r, "rising": False,
+                                    "no_baseline": True, "samples": []}
+    except Exception:
+        pass
+    rows = []
+    for h in holdings:
+        if not isinstance(h, dict):
+            continue
+        sym = str(h.get("symbol") or "").strip()
+        if not sym:
+            continue
+        label = str(h.get("label") or "").strip()
+        key = wind.normalize_text(sym)
+        src = by_norm.get(key)
+        in_effective = key in (effective_norms or set())
+        observed = bool(src) and in_effective
+        rows.append({
+            "symbol": sym, "label": label, "display": label or sym,
+            "budget": h.get("budget"), "in_effective": in_effective,
+            "observed": observed,
+            "events_n": (int(src.get("events_n") or 0)
+                         if observed else None),
+            "comments_n": (int(src.get("comments_n") or 0)
+                           if observed else None),
+            "authors_n": (int(src.get("authors_n") or 0)
+                          if observed else None),
+            "containers_n": (int(src.get("containers_n") or 0)
+                             if observed else None),
+            "rising": bool(src and src.get("rising")) if observed else False,
+            "no_baseline": (bool(src.get("no_baseline"))
+                            if observed else True),
+            "baseline_mean": (src.get("baseline_mean")
+                              if observed else None),
+            "ratio": src.get("ratio") if observed else None})
+    return rows
+
+
+def _wind_holding_lines(holding_rows):
+    if not holding_rows:
+        return []
+    lines = ["部位（[[wind.holding]]，純展示）:"]
+    for r in holding_rows:
+        head = (f"{r['display']}（{r['symbol']}）" if r["label"]
+                else r["symbol"])
+        if not r["in_effective"]:
+            lines.append(
+                f"  {head}: 無觀測資料（@PROG@ wind add {r['symbol']} "
+                f"加入監測）")
+            continue
+        if not r["observed"]:
+            lines.append(
+                f"  {head}: 尚無掃描資料（已在監測清單，"
+                f"跑 @PROG@ wind scan）")
+            continue
+        line = (f"  {head}: {r['events_n']} 則討論/{r['authors_n']} 位作者"
+                f"（{r['comments_n']} 則回應，{r['containers_n']} 個板）")
+        if r["no_baseline"] or r["baseline_mean"] is None:
+            line += "；無歷史"
+        else:
+            line += f"；基線 {r['baseline_mean']}（{r['ratio']} 倍）"
+        if r["rising"]:
+            line += "（升溫）"
+        if r.get("budget") is not None:
+            line += f"；預算 {r['budget']}"
+        lines.append(line)
+    return lines
+
+
 def cmd_wind(app, a):
     """The stock-topic heat board (`soc/core/wind.py`).
 
@@ -434,7 +544,7 @@ def cmd_wind(app, a):
         now = time.time()
         days = max(3, int(getattr(a, "days", 30) or 30))
         cut = now - days * 86400
-        symbols = wind.parse_symbols(w)
+        symbols = wind.effective_symbols(cfg, st, now=now)
         wanted = str(getattr(a, "symbol", "") or "")
         if wanted:
             symbols = [s for s in symbols if s["symbol"] == wanted]
@@ -494,6 +604,67 @@ def cmd_wind(app, a):
                      "--sync，或開 [wind] price_sync)")
         _show(a, payload, *lines)
         return 0
+    if a.action == "add":
+        symbol = str(getattr(a, "symbol", "") or "").strip()
+        if not symbol:
+            die("wind add 要給股票代號或名稱：`@PROG@ wind add <股票>`", 2)
+        try:
+            days = int(getattr(a, "days", 14))
+        except (TypeError, ValueError):
+            die(f"wind add --days 要整數天數，收到 {getattr(a, 'days', 14)!r}", 2)
+        if days <= 0:
+            die(f"wind add --days 要大於 0（收到 {days}）：0 或負數"
+                f"不會建立任何臨時觀察", 2)
+        try:
+            res = wind.overlay_add(
+                st, symbol, days,
+                aliases=tuple(getattr(a, "alias", None) or ()),
+                source="manual", cfg=cfg)
+        except ValueError as e:
+            die(str(e), 2)
+        payload = {"symbol": res["symbol"], "added": res["added"],
+                   "already": res["already"],
+                   "already_in_config": res["already_in_config"],
+                   "already_in_overlay": res["already_in_overlay"],
+                   "source": res["source"], "days": days,
+                   "added_at": res["added_at"],
+                   "expires_at": res["expires_at"],
+                   "aliases": res["aliases"], "row": res["row"]}
+        if res["added"]:
+            lines = [f"[wind] 已加入臨時觀察 {res['symbol']}："
+                     f"來源 {res['source']}，到期 "
+                     f"{human_ts(res['expires_at'], cfg.tz)[:16]}"
+                     f"（約 {days} 天）",
+                     f"看臨時清單: @PROG@ wind watch"]
+        elif res["already_in_config"]:
+            lines = [f"[wind] {res['symbol']} 已在正式清單 "
+                     f"[[wind.symbol]]，不建立臨時觀察"]
+        else:
+            lines = [f"[wind] {res['symbol']} 已在臨時觀察"
+                     f"（來源 {res['source']}，到期 "
+                     f"{human_ts(res['expires_at'], cfg.tz)[:16]}），"
+                     f"不重複建立"]
+        _show(a, payload, *lines)
+        return 0
+    if a.action == "watch":
+        now = time.time()
+        rows = []
+        for r in wind.watch_overlay(st, now=now):
+            rem = float(r.get("expires_at") or now) - now
+            whole = int(rem // 86400)
+            remaining = whole + (1 if rem - whole * 86400 > 0 else 0)
+            rows.append({**r, "remaining_days": max(0, remaining)})
+        table = [{"symbol": r["symbol"], "剩餘天數": r["remaining_days"],
+                  "到期": human_ts(r["expires_at"], cfg.tz)[:16],
+                  "來源": r["source"],
+                  "aliases": ", ".join(r["aliases"]) or "—"}
+                 for r in rows]
+        lines = ([f"[wind] 臨時觀察 {len(rows)} 筆（到期自動失效）",
+                  fmt_table(table)]
+                 if rows else
+                 ["沒有臨時觀察；@PROG@ wind add <股票> 加一筆"])
+        _show(a, {"rows": rows, "count": len(rows)}, *lines)
+        return 0
     # show: the board from the open order if there is one, else raw today
     order = (st.orders(kind="wind", status="open", limit=1) or [None])[0]
     payload = (order or {}).get("payload") or {}
@@ -508,8 +679,15 @@ def cmd_wind(app, a):
                   "samples": []}
                  for r in st.wind_observations(since_day=today)]
     last_scan = st.kv_float(wind.KV_SCAN_KEY, 0.0)
+    effective = wind.effective_symbols(cfg, st)
+    effective_norms = {wind.normalize_text(r["symbol"]) for r in effective}
+    topic_order = (st.orders(kind="wind_topic", status="open",
+                             limit=1) or [None])[0]
+    topic_payload = (topic_order or {}).get("payload") or {}
+    topics = topic_payload.get("topics") or []
+    holding_rows = _wind_holding_rows(cfg, st, board, effective_norms)
     lines = [f"[wind] enabled = {str(w['enabled']).lower()}; 掃描間隔 "
-             f"{int(w['refresh_every_s'])}s; 聲明 {len(w['symbol'])} 個符號; "
+             f"{int(w['refresh_every_s'])}s; 聲明 {len(effective)} 個符號; "
              f"回溯 {w['lookback_days']} 天",
              "上次掃描: " + (human_ts(last_scan, cfg.tz) if last_scan
                               else "never"),
@@ -517,8 +695,13 @@ def cmd_wind(app, a):
               else "開着的 wind 工作單: 無（沒有升溫，或已有人回答）")]
     lines += _wind_board_lines(cfg, board, payload.get("scanned_rows"),
                                payload.get("unknown_ts"))
+    lines += _wind_holding_lines(holding_rows)
+    if topics or topic_order:
+        lines += _wind_topic_lines(topics, (topic_order or {}).get("id"))
     _show(a, {"enabled": w["enabled"], "order_id": (order or {}).get("id"),
-              "board": board, "last_scan_at": last_scan}, *lines)
+              "board": board, "last_scan_at": last_scan,
+              "holding": holding_rows, "topics": topics,
+              "topic_order_id": (topic_order or {}).get("id")}, *lines)
     return 0
 
 
@@ -1234,6 +1417,15 @@ def register(sub, common):
     p.add_argument("--days", type=int, default=7,
                    help="抓/列幾天（預設 7）")
     p.add_argument("--symbol", default="", help="只看這個股票代號/名稱")
+    p = nsub(wsub, "add", help="臨時觀察一檔股票：寫入會到期的觀察清單"
+                              "（預設 14 天），已在正式清單或臨時清單"
+                              "就不重複建立")
+    p.add_argument("symbol", help="股票代號或名稱，例 2451")
+    p.add_argument("--days", type=int, default=14,
+                   help="觀察幾天（預設 14，必須大於 0）")
+    p.add_argument("--alias", action="append", default=None,
+                   help="這檔的別名（可重複給；匹配規則同 [[wind.symbol]]）")
+    nsub(wsub, "watch", help="列出目前有效的臨時觀察與剩餘天數")
     wp.set_defaults(func=cmd_wind)
 
     kp = sub.add_parser("knowledge", parents=[common],

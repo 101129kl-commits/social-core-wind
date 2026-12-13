@@ -375,6 +375,10 @@ const I18N = {
     blockFix: (f) => '它要的是：' + f,
     gateReasons: '被壓住的原因',
     approve: '放行', approveForce: '仍要放行（強制）', reject: '退回改寫',
+    approveAll: '全部批准',
+    approveAllDone: (n) => '全部批准完成：' + n + ' 筆已放行',
+    approveAllStopped: (id, n) => '全部批准停在草稿 #' + id + '（已放行 ' + n + ' 筆）：這筆需要人工看',
+    radarTitle: '雷達日報',
     forceConfirm: '平台認為這段原文不能送。強制放行會記下一筆，你確定嗎？',
     confirmReject: '退回原因',
     origPost: '看原文', ackAll: '全部確認',
@@ -506,6 +510,10 @@ const I18N = {
     blockFix: (f) => 'It wants: ' + f,
     gateReasons: 'Held by',
     approve: 'Approve', approveForce: 'Approve anyway (force)', reject: 'Reject & rewrite',
+    approveAll: 'Approve all',
+    approveAllDone: (n) => 'Approve all done: ' + n + ' approved',
+    approveAllStopped: (id, n) => 'Approve all stopped at draft #' + id + ' (' + n + ' approved): this one needs a human look',
+    radarTitle: 'Radar digest',
     forceConfirm: 'The platform refuses this exact text. Forcing it is recorded. Continue?',
     confirmReject: 'Reason to reject',
     origPost: 'Original', ackAll: 'Ack all',
@@ -754,13 +762,7 @@ function renderStructured(verb, data, box, answer) {
     lines.forEach(n => box.appendChild(n));
     return true;
   }
-  if (verb === 'digest') {
-    box.appendChild(el('h3', null, t('digestTitle')));
-    const pre = el('pre', 'raw', d.digest || '');
-    pre.style.margin = '0';
-    box.appendChild(pre);
-    return true;
-  }
+  if (verb === 'digest') return renderDigestInto(box, d);
   if (verb === 'risk') {
     const items = d.findings || [];
     if (!items.length) { box.appendChild(el('div', 'empty', t('noProblems'))); return true; }
@@ -821,12 +823,51 @@ function renderRound(box, d) {
   return true;
 }
 
+function renderDigestInto(box, d) {
+  /* no clear here: the output panel calls this after appending the verb's
+     own msg line, and clearing would erase it; box-targeted callers clear
+     first (see loadRadarBox) */
+  box.appendChild(el('h3', null, t('digestTitle')));
+  const pre = el('pre', 'raw', (d || {}).digest || '');
+  pre.style.margin = '0';
+  box.appendChild(pre);
+  return true;
+}
+
 /* ------------------------------------------------------ pending & tasks */
 function renderPendingList(box, rows) {
   box.textContent = '';
   if (!rows.length) { box.appendChild(el('div', 'empty', t('noPending'))); return true; }
+  if (box.id === 'pending-box') {
+    const bar = el('div', 'row');
+    bar.style.marginBottom = '10px';
+    const allBtn = el('button', 'act primary small', t('approveAll'));
+    /* snapshot the ids as listed now: the loop keeps working from this
+       list even as each act() refetches the detail and re-renders */
+    const ids = rows.map(r => r.draft_id);
+    allBtn.onclick = () => approveAllPending(ids, allBtn);
+    bar.appendChild(allBtn);
+    box.appendChild(bar);
+  }
   for (const r of rows) box.appendChild(pendingCard(r));
   return true;
+}
+async function approveAllPending(ids, btn) {
+  let done = 0;
+  for (const id of ids) {
+    /* act() is single-flight (it refuses while a verb is running), so the
+       approvals must be awaited one at a time — never Promise.all */
+    const res = await act('ok', {draft: id, force: false}, {btn: btn, silent: true});
+    const rc = res && res.answer ? res.answer.rc : null;
+    if (rc !== 0) {
+      toast(t('approveAllStopped', id, done), 'warn');
+      break;
+    }
+    done++;
+  }
+  if (done === ids.length) toast(t('approveAllDone', done), 'good');
+  detailData = null;
+  load();
 }
 function pendingCard(r) {
   const card = el('div', 'pcard' + (r.blocked ? ' blocked' : ''));
@@ -1114,8 +1155,7 @@ function renderWindShow(box, d) {
   const rows = d.board || [];
   if (!rows.length) {
     box.appendChild(el('div', 'empty', '(沒有資料：聲明 [[wind.symbol]] 後跑 wind scan)'));
-    return true;
-  }
+  } else {
   const wrap = el('div', 'tblwrap');
   const tableEl = document.createElement('table'); tableEl.className = 'tbl';
   const thead = document.createElement('thead');
@@ -1139,6 +1179,61 @@ function renderWindShow(box, d) {
   }
   tableEl.appendChild(tbody); wrap.appendChild(tableEl);
   box.appendChild(wrap);
+  }
+  function windTable(headers, bodyRows) {
+    const w = el('div', 'tblwrap');
+    const t = document.createElement('table'); t.className = 'tbl';
+    const hd = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const h of headers) hr.appendChild(el('th', null, h));
+    hd.appendChild(hr); t.appendChild(hd);
+    const bd = document.createElement('tbody');
+    for (const cells of bodyRows) {
+      const tr = document.createElement('tr');
+      for (const c of cells) tr.appendChild(el('td', null, c));
+      bd.appendChild(tr);
+    }
+    t.appendChild(bd); w.appendChild(t);
+    return w;
+  }
+  const topics = d.topics || [];
+  const topicHead = el('div', 'muted', '話題（wind_topic）');
+  topicHead.style.marginTop = '12px';
+  box.appendChild(topicHead);
+  if (!topics.length) {
+    box.appendChild(el('div', 'empty', '（沒有開着的話題工作單）'));
+  } else {
+    box.appendChild(windTable(
+      ['話題', '則數', '作者', '板', '倍數', '升溫', 'symbols'],
+      topics.map(function (r) {
+        return [r.keyword || '', String(r.events_n == null ? '?' : r.events_n),
+          String(r.authors_n == null ? '?' : r.authors_n),
+          String(r.containers_n == null ? '?' : r.containers_n),
+          (r.no_baseline || r.ratio == null) ? '無基線' : String(r.ratio),
+          r.rising ? '升溫' : '',
+          (r.symbols || []).join(', ')];
+      })));
+  }
+  const holdings = d.holding || [];
+  const holdingHead = el('div', 'muted', '部位（[[wind.holding]]，純展示）');
+  holdingHead.style.marginTop = '12px';
+  box.appendChild(holdingHead);
+  if (!holdings.length) {
+    box.appendChild(el('div', 'empty', '（沒有 [[wind.holding]] 部位宣告）'));
+  } else {
+    box.appendChild(windTable(
+      ['部位', 'symbol', '則數', '作者', '升溫', '預算'],
+      holdings.map(function (r) {
+        const notWatched = r.in_effective === false;
+        const noScan = !notWatched && r.events_n == null;
+        return [r.label || r.symbol || '',
+          r.symbol || '',
+          notWatched ? '無觀測資料' : (noScan ? '尚無掃描資料' : String(r.events_n)),
+          (notWatched || noScan) ? '—' : String(r.authors_n == null ? '?' : r.authors_n),
+          r.rising ? '升溫' : '',
+          r.budget == null ? '—' : String(r.budget)];
+      })));
+  }
   return true;
 }
 function renderBriefingShow(box, d) {
@@ -1492,6 +1587,15 @@ function renderControls() {
   const wBox = el('div'); wBox.id = 'wind-box'; wBox.style.marginTop = '10px';
   wBox.appendChild(el('div', 'empty', '—'));
   kn.appendChild(wBox);
+  kn.appendChild(el('h3', null, t('radarTitle')));
+  const radarRow = el('div', 'row');
+  const radarBtn = button(t('radarTitle'), 'digest', null, null, t('verb').digest[1]);
+  radarBtn.onclick = () => loadRadarBox(radarBtn);
+  radarRow.appendChild(radarBtn);
+  kn.appendChild(radarRow);
+  const radarBox = el('div'); radarBox.id = 'radar-box'; radarBox.style.marginTop = '10px';
+  radarBox.appendChild(el('div', 'empty', '—'));
+  kn.appendChild(radarBox);
   box.appendChild(kn);
 
   /* records pane */
@@ -1547,6 +1651,14 @@ async function loadResearchBox(btn) {
 async function loadWindBox(btn) {
   const res = await act('wind show', {}, {silent: true, btn: btn});
   if (res) renderWindShow($('wind-box'), res.data || {});
+}
+async function loadRadarBox(btn) {
+  const res = await act('digest', {}, {silent: true, btn: btn});
+  if (res) {
+    const target = $('radar-box');
+    target.textContent = '';
+    renderDigestInto(target, res.data || {});
+  }
 }
 
 function switchTab(key) {

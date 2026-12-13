@@ -161,20 +161,67 @@ def cmd_pending(app, a):
     return res
 
 
+def _draft_ids(a):
+    """`ok`/`no` now take one or more ids (nargs="+"); a caller that built the
+    namespace by hand with a bare int still means a one-element batch."""
+    ids = a.draft_id
+    return list(ids) if isinstance(ids, (list, tuple)) else [ids]
+
+
+def _batch_show(a, verb, verb_word, results, lines=None):
+    """One `_show` for a batch verdict: the machine payload is the results
+    list, the exit code is the summary's (all passed 0, any failure 2), and
+    `res=` keeps a wrapping voice's envelope in agreement with that code
+    instead of wrapping the payload as an unconditional success."""
+    failed = sum(1 for r in results if not r["ok"])
+    payload = {"results": results, "count": len(results), "failed": failed}
+    summary = f"{verb_word} {len(results)} 筆：{failed} 筆未過"
+    if failed:
+        res = result.needs_human(summary, data=payload, verb=verb)
+    else:
+        res = result.ok(summary, data=payload, verb=verb)
+    lines = (lines if lines is not None else [r["msg"] for r in results])
+    _show(a, payload, *(list(lines) + [summary]), res=res)
+    return res
+
+
 def cmd_ok(app, a):
-    r = flow.approve(app.st, app.cfg, app.writers, a.draft_id, edit=a.edit,
-                     force=a.force)
-    _show(a, r, r.msg)
-    if not a.json:
-        for b in (r.data or {}).get("blockers") or []:
-            print(f"  blocker: {b}")
-    return r
+    ids = _draft_ids(a)
+    if len(ids) == 1:
+        r = flow.approve(app.st, app.cfg, app.writers, ids[0], edit=a.edit,
+                         force=a.force)
+        _show(a, r, r.msg)
+        if not a.json:
+            for b in (r.data or {}).get("blockers") or []:
+                print(f"  blocker: {b}")
+        return r
+    if a.edit is not None:
+        msg = ("批次模式不支持 --edit，逐筆改字請用單筆 "
+               "%PROG% ok <id> --edit")
+        results = [{"draft_id": did, "ok": False, "rc": 2, "msg": msg}
+                   for did in ids]
+        return _batch_show(a, "ok", "批准", results, lines=[msg])
+    results = []
+    for did in ids:
+        r = flow.approve(app.st, app.cfg, app.writers, did, edit=None,
+                         force=a.force)
+        results.append({"draft_id": did, "ok": r.rc == 0, "rc": r.rc,
+                        "msg": r.msg})
+    return _batch_show(a, "ok", "批准", results)
 
 
 def cmd_no(app, a):
-    r = flow.reject(app.st, app.cfg, a.draft_id, reason=a.reason)
-    _show(a, r, r.msg)
-    return r
+    ids = _draft_ids(a)
+    if len(ids) == 1:
+        r = flow.reject(app.st, app.cfg, ids[0], reason=a.reason)
+        _show(a, r, r.msg)
+        return r
+    results = []
+    for did in ids:
+        r = flow.reject(app.st, app.cfg, did, reason=a.reason)
+        results.append({"draft_id": did, "ok": r.rc == 0, "rc": r.rc,
+                        "msg": r.msg})
+    return _batch_show(a, "no", "拒絕", results)
 
 
 def cmd_ack(app, a):
@@ -746,7 +793,7 @@ def build_parser(prog="facebook"):
                                             "升溫熱區的容器"}),)),
     v("pending", cmd_pending, "drafts the gate is holding for a human")
     v("ok", cmd_ok, "approve a held draft (it enters the paced queue)",
-      (("draft_id", {"type": int}),),
+      (("draft_id", {"type": int, "nargs": "+"}),),
       (("--edit", {"help": "approve with this text instead (it goes back "
                            "through the pipeline)"}),),
       (("--force", {"action": "store_true", "help": "approve even though a "
@@ -764,7 +811,7 @@ def build_parser(prog="facebook"):
                                                     "false"}),))
     v("no", cmd_no, "reject a draft (reopens the gen order with your reason "
       "as the rewrite instruction)",
-      (("draft_id", {"type": int}),), (("--reason", {}),))
+      (("draft_id", {"type": int, "nargs": "+"}),), (("--reason", {}),))
     v("ack", cmd_ack, "confirm you (the agent) delivered the notifications",
       (("--all", {"action": "store_true"}),),
       (("--ids", {"nargs": "*", "type": int, "default": []}),))

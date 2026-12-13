@@ -25,7 +25,11 @@
 4. **熱度掃描 (wind)**（`[wind] enabled` 才跑，預設 off）：重數已存 events
    裡 `[[wind.symbol]]` 的每日討論量，對比自身基線；有升溫就開（或刷新）
    一張全域 `wind` 工作單。只讀本機 DB、失敗只記一筆，不影響這一輪；
-   排程節律與失敗契約比照 briefing。`auto_research`／`price_sync` 開啟時，
+   排程節律與失敗契約比照 briefing。`[wind] topic_scan` 開啟時（預設 off）
+   另跑一遍話題掃描：有自己的節律（`topic_refresh_every_s`，預設 21600 秒）
+   與獨立戳記，升溫話題開（或刷新）一張 `wind_topic` 工作單，結果嵌在
+   這一輪 `wind` 欄位的 `topic` 子樹裡，不新增頂層輪次鍵；話題掃描失敗
+   只記一筆，不影響符號掃描與這一輪其餘步驟。`auto_research`／`price_sync` 開啟時，
    掃描會順帶排一筆調查／抓一次展示用的日價量，失敗只記一筆。
 5. **過期**：超過 `[gate] reply_window_h` 的事件連同工作單一起關掉。
 6. **排水 (drain)**：pacer 送出到期的動作。沒有東西到期就**回傳**
@@ -218,6 +222,21 @@ persona、goal 或背景，下一題就會看到。`wind` 單的 payload 是掃�
 `[wind] max_self_posts_per_day` 是頻率閘：超過上限只擋這次發言，
 wind 單保持開著。PTT 的主動發言會被 writer 誠實擋下（`post` 尚未
 實作），不會假裝送出。
+
+`wind_topic` 單是話題掃描的對應物：payload 是掃描當下的話題板（每話題
+近窗與基線計數、倍數、升溫旗標、樣本 event id、已知配對的 `symbols` 與
+`mapped`），同樣掃一次刷新一次、不逐讀重算；回答**只收 `--reason`**，
+帶 `--text` 會被擋下（rc 2，單子保持開著，叫你改用 `wind add` 或先回答
+判讀）。話題↔股票的對應是你的判讀，不是工具算出來的——核心只認
+`[[wind.topic_map]]` 宣告的配對，未命中照樣開單（`mapped: false`），
+不推測。`judgment_research` 開啟時，單子上「研究 #N（觀點，不是工具
+結論）」只是預先排好的判讀素材（附樣本 e\<id\>），答案不關單、不發送；
+關單仍要 `--reason`，要發文仍等 `ok`。要持續盯某檔股票就用
+`wind add <股票> [--days N]`，不要靠回答話題單來盯。
+批次核准：`ok 12 13 14`、`no 12 13 --reason "..."` 逐筆套用同一個單筆
+契約（輸出 `results` 每筆一列、全過 rc 0、任一未過 rc 2；批次拒 `--edit`，
+`--force` 對每筆生效，單筆行為與從前完全相同）；`wind add` 寫入的 kv
+overlay 到期自動失效，`wind watch` 列有效列與剩餘天數。
 
 prompt 會大聲說出平台的名詞：「你看到一則 {post}（來自 {place}）」、
 「只輸出 {comment} 本身」。這些字由 `packs.nouns()` 回答，也就是由

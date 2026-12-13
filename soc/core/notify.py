@@ -26,7 +26,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
-from . import providers
+from . import dialect, providers
 from .util import one_line, trunc
 
 
@@ -264,6 +264,35 @@ def _routes(cfg, st, default_notifier):
     return out
 
 
+_MERGE_ANCHORS = (" — @PROG@", " — %PROG%")
+
+
+def _merged_excerpt(text, limit=120):
+    """One notification's share of a merged message.
+
+    The actionable instruction rides at the END of these texts
+    (`… — @PROG@ ok 12 / @PROG@ no 12`), so plain head truncation was the
+    one cut guaranteed to remove exactly the part a phone reader needs.
+    When the anchor is present, keep from the anchor to the end verbatim
+    and give the head whatever room is left (80 chars for a typical short
+    tail, less for a long one, so the excerpt still fits `limit` unless
+    the tail alone does not). Without an anchor, the old head cut stands.
+    """
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    idx = -1
+    for anchor in _MERGE_ANCHORS:
+        i = s.find(anchor)
+        if i >= 0 and (idx < 0 or i < idx):
+            idx = i
+    if idx < 0:
+        return trunc(s, limit)
+    tail = s[idx:]
+    head_len = min(80, max(0, limit - 1 - len(tail)))
+    return s[:head_len] + "…" + tail
+
+
 def _route_for(routes, kind, default_notifier):
     for rname, kinds, nt in routes:
         if not kinds or kind in kinds:
@@ -310,7 +339,7 @@ def emit(cfg, st, notifier=None, now=None, force=False):
     for key in order:
         rname, nt, grows = groups[key]
         if len(grows) >= max(2, merge_after):
-            body = " ｜ ".join(f"{i + 1}) {trunc(r['text'], 120)}"
+            body = " ｜ ".join(f"{i + 1}) {_merged_excerpt(r['text'], 120)}"
                                for i, r in enumerate(grows[:merge_after * 2]))
             text = f"{len(grows)} things need attention (merged so you are not " \
                    f"spammed): {body}"
@@ -340,6 +369,11 @@ def emit(cfg, st, notifier=None, now=None, force=False):
 
 def _deliver(cfg, st, notifier, text, ids, kind, out, now, force=False,
              route=""):
+    # Direct delivery (webhook/stdout) never passes through `dialect.show`,
+    # so the program-name placeholders producers write (`@PROG@ ok 12`)
+    # would arrive literally. Expand at this one send-time point: the row
+    # in state keeps its unexpanded text, only the copy that leaves does not.
+    text = dialect.expand(text)
     try:
         ref = notifier.send(text)
     except Exception as e:

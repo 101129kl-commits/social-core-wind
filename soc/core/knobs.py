@@ -641,6 +641,92 @@ TABLE = {
                               "the heat rows; needs the optional twstock/"
                               "yfinance import and says so honestly when it "
                               "is missing", False, WIND_MOD),
+        "topic_scan": k(BOOL, "on = a slower second pass also counts topic "
+                              "words (tokenizer output) over a recent window "
+                              "against their own baseline and opens one "
+                              "`wind_topic` work order when a topic rises; "
+                              "off = no topic pass, no topic scan stamp, and "
+                              "the round's wind dict carries no `topic` key",
+                        False, WIND_MOD),
+        "topic_refresh_every_s": k(SECONDS, "minimum seconds between two "
+                                            "topic scans; the default is "
+                                            "deliberately large (21600) "
+                                            "because a 7-day recent window "
+                                            "re-scanned on a short rhythm is "
+                                            "pure waste — the same rows re-"
+                                            "counted, nothing new learned",
+                                    False, WIND_MOD, "seconds"),
+        "topic_recent_days": k(INT, "how many calendar days (today included) "
+                                    "form the topic scan's recent window",
+                               False, WIND_MOD, "days"),
+        "topic_baseline_days": k(INT, "how many calendar days before the "
+                                      "recent window form a topic's "
+                                      "baseline; missing days count as 0, "
+                                      "because a topic nobody mentioned is "
+                                      "exactly the baseline",
+                               False, WIND_MOD, "days"),
+        "min_topic_events": k(INT, "a topic word needs at least this many "
+                                   "other-author rows in the recent window "
+                                   "before it may be called rising",
+                              False, WIND_MOD, "events"),
+        "min_topic_ratio": k(FLOAT, "a topic's recent daily mean must reach "
+                                    "this multiple of (baseline daily mean "
+                                    "+ 1) to be called rising",
+                             False, WIND_MOD),
+        "min_topic_authors": k(INT, "a topic needs at least this many "
+                                    "distinct other authors in the recent "
+                                    "window before it may be called rising "
+                                    "(one person repeating themselves is "
+                                    "not a topic)",
+                               False, WIND_MOD, "authors"),
+        "topic_max_board": k(INT, "at most this many candidate topics ride "
+                                  "in the wind_topic order payload, rising "
+                                  "first (the board is sorted before it is "
+                                  "cut)",
+                             False, WIND_MOD, "topics"),
+        "topic_map": k(LIST, "the [[wind.topic_map]] array of tables "
+                             "(keyword, symbols). Hand-edited in "
+                             "config.toml: one row's symbol list is not "
+                             "expressible in `config set`. This declared "
+                             "table is the only topic->symbol "
+                             "correspondence the core uses; a topic with "
+                             "no row here ships unmapped, never guessed at",
+                       False, WIND_MOD),
+        "auto_watch": k(BOOL, "on = a rising topic that already has a "
+                              "declared [[wind.topic_map]] row adds its "
+                              "paired symbols to the temporary watch list "
+                              "(`wind add`/`wind watch`, source=discovery); "
+                              "unmapped topics never auto-add, because the "
+                              "core does not guess correspondences. Off (the "
+                              "default) = discovered topics stay a "
+                              "judgement, never a standing watch, and the "
+                              "topic scan writes nothing",
+                        False, WIND_MOD),
+        "auto_watch_days": k(INT, "how many days an auto_watch entry stays "
+                                  "on the temporary watch list before it "
+                                  "expires on its own (the overlay row's "
+                                  "source stays \"discovery\" so `wind "
+                                  "watch` can tell it from a manual add)",
+                             False, WIND_MOD, "days"),
+        "holding": k(LIST, "the [[wind.holding]] array of tables (symbol, "
+                           "optional label, optional budget). Hand-edited "
+                           "in config.toml: `config set` refuses it "
+                           "because one comma-separated value cannot "
+                           "express one holding's fields. 純展示視角，"
+                           "不參與任何計算：部位只決定 wind show 與儀表板"
+                           "怎麼排列這些符號，沒有任何熱度、價格或發送"
+                           "計算讀它，符號也不必出現在 [[wind.symbol]]",
+                     False, WIND_MOD),
+        "judgment_research": k(BOOL, "on = each open wind / wind_topic "
+                                     "order queues at most one templated "
+                                     "research question per day (kv-deduped "
+                                     "like auto_research) and the research "
+                                     "id is written into the order payload "
+                                     "as judgment_ask; the answer stays a "
+                                     "labelled outside viewpoint shown on "
+                                     "the order — it never closes the "
+                                     "order and never triggers a send",
+                                False, WIND_MOD),
     },
     "read": {p: k(PROVIDER, "which provider reads this purpose; no silent "
                             "fallback — if it cannot do the purpose, doctor "
@@ -1012,6 +1098,19 @@ def coerce(cfg, section, key, text):
             "research.endpoint is an array of tables ([[research.endpoint]]); "
             "edit config/config.toml by hand — a comma-separated value cannot "
             "express one endpoint's name/kind/url")
+    if section == "wind" and key in ("symbol", "holding", "topic_map"):
+        # Same trap as briefing.source above, for the three wind table
+        # arrays: `config set wind.symbol 2330` used to write a string list
+        # into local.toml that _wind_symbols then refused at the NEXT load
+        # as "rows must be tables" — refused here instead, where the
+        # mistake is made, with the table's own fields named.
+        _fields = {"symbol": "symbol/aliases",
+                   "holding": "symbol/label/budget",
+                   "topic_map": "keyword/symbols"}[key]
+        raise ValueError(
+            f"wind.{key} is an array of tables ([[wind.{key}]]); "
+            "edit config/config.toml by hand — a comma-separated value cannot "
+            f"express one row's {_fields}")
     if entry.get("choices"):
         # a `choices` list that is only displayed is a documented dial nobody
         # watches: `out_of_window_action = "sleep"` would otherwise be written

@@ -13,6 +13,11 @@ Order kinds (state.work_orders; one open order per (kind, event)):
             counts of discussion per declared symbol; the answer is the
             brain's judgement, recorded and nothing else — like risk, it is
             a global ticket (event_id NULL, one open, refreshed per scan)
+  wind_topic
+            read the rising-topic board (soc/core/wind.py's v3 discovery
+            pass): the tool's counts per topic word; the answer is the
+            brain's topic->stock correspondence judgement, recorded and
+            nothing else — the same global-ticket shape as wind
 
 Answers close implicitly: doing the right thing closes the order, a refused
 gen answer reopens it with a softer frame (refusals.LADDER), and a rejected
@@ -30,7 +35,7 @@ from . import (briefing as briefing_mod, gate as gate_mod, humanize,
 from .providers.base import NeedsHuman, Target, WriteUnsupported
 from .util import norm_name, trunc
 
-ORDER_KINDS = ("triage", "gen", "notables", "risk", "wind")
+ORDER_KINDS = ("triage", "gen", "notables", "risk", "wind", "wind_topic")
 VERDICTS = ("ai_auto", "ai_notify", "manual", "skip")
 NOTABLE_STATUSES = ("notable", "public_person", "watch", "verified_normal")
 
@@ -189,6 +194,13 @@ def order_payload(st, cfg, order):
         # time and stored them here, so a re-read stays audit-stable (the
         # next scan refreshes it, nothing else does)
         payload.setdefault("symbols", [])
+    elif kind == "wind_topic":
+        # same rule as wind: the payload IS the topic board, assembled at
+        # scan time and stored, so a re-read stays audit-stable
+        payload.setdefault("topics", [])
+    if kind in ("wind", "wind_topic") and payload.get("judgment_ask"):
+        payload.update(_judgment_research_view(
+            st, cfg, payload["judgment_ask"]))
     payload["order_id"] = order.get("id")
     payload["attempt"] = order.get("attempt") or 1
     payload["status"] = order.get("status")
@@ -208,7 +220,8 @@ def _answer_with(kind):
             "notables": "--notable-status + --evidence",
             "risk": "--reason (what you did about it)",
             "wind": '--reason "你的判讀"；要主動發言加 --text "..." '
-                    "[--target <url 或容器 key>]"}.get(kind, "")
+                    "[--target <url 或容器 key>]",
+            "wind_topic": '--reason "話題與股票的對照判讀"'}.get(kind, "")
 
 
 def tasks(st, cfg, kind=None, limit=20):
@@ -216,6 +229,73 @@ def tasks(st, cfg, kind=None, limit=20):
     for order in st.orders(kind=kind, status="open", limit=limit):
         out.append(order_payload(st, cfg, order))
     return out
+
+
+def _judgment_research_view(st, cfg, rid):
+    """What the D15 research question on a wind order has become, read at
+    payload-build time. The shared queue's own row carries STATE (pending /
+    running / done / failed) but no answer text — the words a finished
+    search found live in this deployment's knowledge store under the same
+    query (`research.run` stored them there). So the view is the queue
+    row's state plus, when done, the first matching knowledge summary;
+    anything unreadable simply adds nothing. A queue row belonging to a
+    DIFFERENT deployment (a recycled id) is not this order's answer."""
+    try:
+        from . import knowledge as knowledge_mod
+        from . import ledger as ledger_mod
+        from . import research as research_mod
+        row = research_mod.get(rid)
+        if not row:
+            return {}
+        try:
+            expected = ledger_mod.deployment_key(cfg)
+        except Exception:
+            expected = ""
+        if expected and row.get("deployment") \
+                and row.get("deployment") != expected:
+            return {}
+        out = {}
+        state = str(row.get("state") or "")
+        if state:
+            out["judgment_state"] = state
+        if state == "done":
+            query = str(row.get("query") or "")
+            excerpt = ""
+            for tag in ("wind", ""):
+                try:
+                    pool = knowledge_mod.rows(st, tag=tag, limit=100)
+                except Exception:
+                    pool = []
+                for kr in pool:
+                    if str(kr.get("query") or "") == query:
+                        excerpt = str(kr.get("summary")
+                                      or kr.get("title") or "")
+                        break
+                if excerpt:
+                    break
+            if excerpt:
+                out["judgment_answer"] = excerpt
+        return out
+    except Exception:
+        return {}
+
+
+def _judgment_line(p):
+    """The D15 research marker on a wind order line: the id, labelled as
+    an outside viewpoint (研究觀點，不是工具結論), its queued/answered
+    state when known, and — once answered — the first 200 characters of
+    the answer summary. Rendering the excerpt never closes or sends
+    anything; answering the order still takes the operator's --reason."""
+    line = f"\n      研究 #{p.get('judgment_ask')}（觀點，不是工具結論）"
+    label = {"pending": "已排", "running": "處理中", "done": "已答",
+             "failed": "已失敗"}.get(str(p.get("judgment_state") or ""), "")
+    if label:
+        line += f"：{label}"
+    excerpt = (p.get("judgment_answer") or p.get("judgment_excerpt")
+               or p.get("research_answer") or "")
+    if excerpt:
+        line += f"\n        {trunc(str(excerpt), 200)}"
+    return line
 
 
 def order_line(p, prompt=True):
@@ -294,11 +374,50 @@ def order_line(p, prompt=True):
             if r.get("samples"):
                 line += f"\n        samples: " + " ".join(
                     f"e{i}" for i in (r["samples"][:3]))
+        if p.get("judgment_ask"):
+            line += _judgment_line(p)
         if p.get("unknown_ts"):
             line += f"\n      {p['unknown_ts']} 列沒有時間戳記，未計入任何一日"
         line += (f"\n      -> @PROG@ answer {oid} --reason \"你的判讀\"；"
                  f"要主動發言加 --text \"...\" [--target 容器]"
                  f"（草稿一律等 ok）")
+        return line
+    if kind == "wind_topic":
+        rows = p.get("topics") or []
+        rising = [r for r in rows if r.get("rising")]
+        win = p.get("window") or {}
+        recent_win = win.get("recent_days")
+        baseline_win = win.get("baseline_days")
+        if baseline_win is None and rows:
+            baseline_win = rows[0].get("baseline_days")
+        line = (f"[{oid}] TOPIC #{oid} 升溫話題 {len(rising)} 個"
+                f"（近窗 {recent_win if recent_win is not None else '?'} 日 "
+                f"vs 基線 {baseline_win if baseline_win is not None else '?'} 日）")
+        for r in rows[:12]:
+            flag = " RISING（升溫）" if r.get("rising") else ""
+            if r.get("no_baseline") or r.get("ratio") is None:
+                base = "無基線"
+            else:
+                base = f"{r.get('ratio')} 倍"
+            line += (f"\n      {r.get('keyword')}: {r.get('events_n')} 則/"
+                     f"{r.get('authors_n')} 位作者 {base}{flag}")
+            if r.get("hot_containers"):
+                line += f"\n        熱區: " + " ".join(
+                    f"c{cid}" for cid in r["hot_containers"])
+            if r.get("samples"):
+                line += f"\n        samples: " + " ".join(
+                    f"e{i}" for i in (r["samples"][:3])) + "（trace e<id> 回查）"
+            symbols = r.get("symbols") or []
+            if r.get("mapped") or symbols:
+                line += f"\n        symbols: " + ", ".join(
+                    str(s) for s in symbols)
+        if p.get("judgment_ask"):
+            line += _judgment_line(p)
+        if p.get("unknown_ts"):
+            line += f"\n      {p['unknown_ts']} 列沒有時間戳記，未計入任何一日"
+        line += (f"\n      -> @PROG@ answer {oid} --reason "
+                 f"\"話題與股票的對照判讀\""
+                 f"（要盯就 @PROG@ wind add <股票>；回答本身不發送任何東西）")
         return line
     return f"[{oid}] {kind.upper()} {p}"
 
@@ -404,6 +523,28 @@ def open_wind(st, cfg, payload):
     return oid, created
 
 
+def open_wind_topic(st, cfg, payload):
+    """The topic board's job ticket: `open_wind`'s shape copied exactly
+    (the DB's unique index does not cover event_id-NULL orders, so the
+    no-stacking rule lives here): at most one open at a time, refreshed in
+    place on the next scan instead of stacked, mirrored only when first
+    opened. The refresh is also what keeps the standing ticket ahead of
+    patrol's stale sweep for event_id-NULL orders."""
+    existing = [o for o in st.orders(kind="wind_topic", status="open",
+                                     limit=3)]
+    if existing:
+        st.reopen_order(existing[0]["id"], payload,
+                        int(existing[0].get("attempt") or 1), "")
+        return existing[0]["id"], False
+    oid, created = st.open_order("wind_topic", None, payload)
+    if created:
+        mirror(cfg, "task_open", order_id=oid, kind="wind_topic",
+               rising=[r.get("keyword") for r in
+                       (payload or {}).get("topics") or []
+                       if r.get("rising")])
+    return oid, created
+
+
 # -------------------------------------------------------------------- answer
 def answer(st, cfg, writers, order_id, *, verdict=None, text=None,
            reason="", notable_status="", notable_category="",
@@ -474,6 +615,27 @@ def answer(st, cfg, writers, order_id, *, verdict=None, text=None,
         mirror(cfg, "task_done", order_id=order_id, kind="wind",
                result=reason[:200])
         return R(True, 0, f"wind order {order_id} closed (judgement "
+                          f"recorded; nothing was sent)",
+                 {"result": reason})
+    if kind == "wind_topic":
+        # First version of the topic ticket answers with judgement ONLY:
+        # no --text rides along (there is no statement to draft behind a
+        # topic word, and guessing one is exactly the core's refusal), and
+        # a --reason close creates no draft and queues nothing. Watching a
+        # mapped symbol is the separate `wind add` verb's job.
+        if text is not None and str(text).strip():
+            return R(False, 2,
+                     "話題單（wind_topic）首版不附帶發言：這一單不收 --text，"
+                     "保持開著；要盯就用 @PROG@ wind add <股票>",
+                     {"order_id": order_id})
+        if not reason:
+            return R(False, 2, "a wind_topic order needs --reason "
+                               "\"話題與股票的對照判讀\" (numbers without a "
+                               "judgement are not an answer)")
+        st.answer_order(order_id, result=reason)
+        mirror(cfg, "task_done", order_id=order_id, kind="wind_topic",
+               result=reason[:200])
+        return R(True, 0, f"wind_topic order {order_id} closed (judgement "
                           f"recorded; nothing was sent)",
                  {"result": reason})
     return R(False, 1, f"unknown order kind {kind!r}")

@@ -104,7 +104,27 @@ DEFAULT_WIND = {"enabled": False, "refresh_every_s": 3600.0,
                 # two opt-in network helpers, each its own honest failure.
                 "prompt_context": True, "max_self_posts_per_day": 2,
                 "auto_research": False, "price_sync": False,
-                "symbol": []}
+                "symbol": [],
+                # v3 topic discovery (docs/wind/plan-v3.md M10): off by
+                # default like the rest of wind; the topic pass is a slow,
+                # independent rhythm (21600s) because a 7-day window re-read
+                # on a short rhythm is pure waste. `topic_map` rows are
+                # hand-edited [[wind.topic_map]] tables, the only declared
+                # topic->symbol correspondence the core may ever use.
+                # auto_watch/auto_watch_days are registered here now and
+                # used by the next stick (overlay) later.
+                "topic_scan": False, "topic_refresh_every_s": 21600.0,
+                "topic_recent_days": 7, "topic_baseline_days": 28,
+                "min_topic_events": 5, "min_topic_ratio": 2.0,
+                "min_topic_authors": 3, "topic_max_board": 12,
+                "topic_map": [], "auto_watch": False,
+                "auto_watch_days": 14,
+                # v3 display-only holdings ([[wind.holding]]): which watched
+                # symbols the operator actually holds, for show/dashboard
+                # ordering; nothing computes from them. `judgment_research`
+                # (D15) optionally queues one research question per wind /
+                # wind_topic order per day; off by default like the rest.
+                "holding": [], "judgment_research": False}
 
 BRIEFING_SOURCE_KEYS = ("name", "kind", "url", "path", "weight", "enabled",
                         "items_path", "title_path", "url_path", "summary_path",
@@ -361,6 +381,103 @@ def _wind_symbols(raw):
     return out
 
 
+def _wind_topic_map(raw):
+    """`[[wind.topic_map]]` rows: one topic keyword + its declared symbols.
+
+    Shaped exactly like `_wind_symbols`: a row is a table, the keyword is
+    non-empty and unique (it is the row's id on the topic board payload, so
+    a duplicate would silently overwrite the first), and symbols is a string
+    list, tolerating a comma string the way aliases do. This declared table
+    is the ONLY topic->symbol correspondence the core may use: a topic with
+    no row here ships unmapped, never guessed at.
+    """
+    rows = (raw or {}).get("topic_map") or []
+    if isinstance(rows, dict):              # a lone table is one row
+        rows = [rows]
+    out, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ConfigError("[[wind.topic_map]] rows must be tables "
+                              "(keyword = \"...\", symbols = [...])")
+        keyword = str(row.get("keyword") or "").strip()
+        if not keyword:
+            raise ConfigError("[[wind.topic_map]] needs a keyword — the row "
+                              "maps a topic word to symbols; say what")
+        if keyword in seen:
+            raise ConfigError(
+                f"[[wind.topic_map]] keyword {keyword!r} is declared twice; "
+                f"the keyword is the row's id in the topic board payload, so "
+                f"the second would overwrite the first")
+        seen.add(keyword)
+        symbols = row.get("symbols")
+        if symbols is None:
+            symbols = []
+        elif isinstance(symbols, str):
+            symbols = [s for s in symbols.split(",") if s.strip()]
+        elif not isinstance(symbols, (list, tuple)):
+            raise ConfigError(
+                f"[[wind.topic_map]] keyword {keyword!r}: symbols must be a "
+                f"string list, got {symbols!r}")
+        symbols = [str(s).strip() for s in symbols if str(s).strip()]
+        out.append({"keyword": keyword, "symbols": symbols})
+    return out
+
+
+def _wind_holding(raw):
+    """`[[wind.holding]]` rows: one held symbol + optional label/budget.
+
+    Shaped exactly like `_wind_symbols` (a row is a table, the symbol is
+    non-empty and unique), with two stricter fields of its own: `label`
+    must be a string when present, and `budget` must be a typed number
+    when present — a `"100000"` spelled as text is refused here, at load,
+    with the error pointing at [wind] like every other wind dial.
+
+    A holding is a DISPLAY perspective only: it is not required to appear
+    in [[wind.symbol]] (an unobserved holding renders as 無觀測資料), and
+    no heat, price or send calculation reads it.
+    """
+    rows = (raw or {}).get("holding") or []
+    if isinstance(rows, dict):              # a lone table is one row
+        rows = [rows]
+    out, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ConfigError("[[wind.holding]] rows must be tables "
+                              "(symbol = \"...\", label = \"...\", "
+                              "budget = ...)")
+        sym = str(row.get("symbol") or "").strip()
+        if not sym:
+            raise ConfigError("[[wind.holding]] needs a symbol — the row "
+                              "names a held symbol; say what")
+        if sym in seen:
+            raise ConfigError(
+                f"[[wind.holding]] symbol {sym!r} is declared twice; the "
+                f"symbol is the row's id on the wind show board, so the "
+                f"second would overwrite the first")
+        seen.add(sym)
+        label = row.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ConfigError(
+                f"[wind] [[wind.holding]] symbol {sym!r}: label wants a "
+                f"string, got {label!r}")
+        budget = None
+        if row.get("budget") is not None:
+            value = row["budget"]
+            if isinstance(value, bool) or \
+                    not isinstance(value, (int, float)):
+                raise ConfigError(
+                    f"[wind] [[wind.holding]] symbol {sym!r}: budget "
+                    f"wants a number, got {value!r}")
+            if float(value) < 0:
+                raise ConfigError(
+                    f"[wind] [[wind.holding]] symbol {sym!r}: budget "
+                    f"must be 0 or more, got {value!r}")
+            budget = value
+        out.append({"symbol": sym, "label": (label or "").strip(),
+                    "budget": budget})
+    return out
+
+
 def _wind_settings(raw):
     """`[wind]` -> typed dials, refusing a typo or a string-of-a-number
     (same rule as `[briefing]`/`[research]`: an untyped "2" that reached the
@@ -375,16 +492,28 @@ def _wind_settings(raw):
                           f"(known: {sorted(known)})")
     out = dict(DEFAULT_WIND)
     out["enabled"] = _toml_bool(raw.get("enabled", out["enabled"]))
-    for key in ("prompt_context", "auto_research", "price_sync"):
+    for key in ("prompt_context", "auto_research", "price_sync",
+                "topic_scan", "auto_watch", "judgment_research"):
         out[key] = _toml_bool(raw.get(key, out[key]))
     for key, integer, minimum in (
             ("refresh_every_s", False, 0.0), ("lookback_days", True, 1),
             ("baseline_days", True, 2), ("min_events", True, 1),
             ("min_ratio", False, 1.0), ("max_samples", True, 1),
-            ("max_self_posts_per_day", True, 0)):
+            ("max_self_posts_per_day", True, 0),
+            # v3 topic dials: same typed-at-load rule, so a "5" spelled as
+            # text fails while the file is read, not mid-scan. min_topic_ratio
+            # may go below 1 (an operator deliberately loosening the gate on a
+            # small deployment); the other floors keep a window meaningful.
+            ("topic_refresh_every_s", False, 0.0),
+            ("topic_recent_days", True, 1), ("topic_baseline_days", True, 1),
+            ("min_topic_events", True, 1), ("min_topic_ratio", False, 0.0),
+            ("min_topic_authors", True, 1), ("topic_max_board", True, 1),
+            ("auto_watch_days", True, 1)):
         out[key] = _briefing_number(key, raw.get(key, out[key]),
                                     integer=integer, minimum=minimum)
     out["symbol"] = _wind_symbols(raw)
+    out["topic_map"] = _wind_topic_map(raw)
+    out["holding"] = _wind_holding(raw)
     return out
 
 

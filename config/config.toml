@@ -510,7 +510,9 @@ weight = 1.0
 # 升溫，並開一張 wind 工作單讓外面的大腦判讀（數字的意義由回答決定，核心
 # 不會因升溫發送任何東西）。不抓網頁、不发消息、不做語意判斷。回答 wind
 # 單時 `--text` 會產生等你批准的主動發言草稿（`wind impact`／`wind price`
-# 是兩個只讀檢視）。
+# 是兩個只讀檢視）。話題引擎（`topic_scan`）開著時，升溫話題會另開一張
+# `wind_topic` 單；`wind add` 是臨時盯股（寫入 kv overlay，到期自動失效，
+# 不改本檔），`wind watch` 列有效列與剩餘天數。
 #
 # 股票辨識是純字串比對：符號本身加 aliases（簡稱、俗稱）都列出來才數得到；
 # 「統一」「開發金」這類與日常詞重疊的名稱，誤入的列會連同樣本 event id
@@ -527,6 +529,18 @@ weight = 1.0
 # max_self_posts_per_day = 2 # 主動發言頻率閘；0 = 不設限
 # auto_research = false      # 升溫時自動排一筆 research ask（共用佇列，找「為什麼變多」）
 # price_sync = false         # 抓日價量當展示欄（需 pip install twstock；缺了誠實跳過）
+# topic_scan = false         # 話題引擎總開關（預設 false）；開了用獨立慢節律掃升溫話題
+# topic_refresh_every_s = 21600  # 話題掃描最小間隔秒數（預設 21600）；近窗重掃太頻是純浪費
+# topic_recent_days = 7       # 話題近窗天數（預設 7，含今天）
+# topic_baseline_days = 28    # 話題基線天數（預設 28，近窗之前的日均當基線）
+# min_topic_events = 5        # 升溫門檻：近窗至少幾則討論才算數（預設 5）
+# min_topic_ratio = 2.0       # 升溫門檻：近窗日均 >= 倍數 x (基線日均 + 1)（預設 2.0）
+# min_topic_authors = 3       # 升溫門檻：近窗至少幾位不同作者（預設 3）
+# topic_max_board = 12        # 話題板最多帶幾名候選話題進單（預設 12）
+# auto_watch = false          # 升溫且已在 topic_map 配對的話題，自動把配對符號 wind add 入列（預設 false）
+# auto_watch_days = 14        # auto_watch 自動入列的有效天數（預設 14，到期自動失效）
+# judgment_research = false   # 每張 wind/wind_topic 單每日排一筆研究提問並附樣本（預設 false）；
+#                             # 答案是「研究 #N（觀點，不是工具結論）」，不關單、不發送
 #
 # [[wind.symbol]]
 # symbol = "2330"
@@ -535,6 +549,17 @@ weight = 1.0
 # [[wind.symbol]]
 # symbol = "2408"
 # aliases = ["南亞科"]
+
+# 話題->股票對應的唯一宣告來源（手寫、config set 不表達）；未命中照開單不猜：
+# [[wind.topic_map]]
+# keyword = "矽光子"
+# symbols = ["2451"]
+
+# 部位視角（純展示，不參與熱度/價格/發送計算，symbol 不必在 [[wind.symbol]]）：
+# [[wind.holding]]
+# symbol = "2330"
+# label = "台積電"            # 選填字串
+# budget = 100000             # 選填數字，不接受字串數字
 
 
 # ------------------------------------------------------------------- rules

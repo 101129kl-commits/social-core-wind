@@ -36,6 +36,7 @@ import json
 import re
 import statistics
 import time
+from collections import Counter
 from unicodedata import normalize
 
 from . import flow, research
@@ -44,6 +45,18 @@ from .util import day_str, norm_name
 #: kv key holding the last scan stamp (one per deployment, like briefing's
 #: per-source last_attempt — the schedule lives with the scanner, not the file).
 KV_SCAN_KEY = "wind_last_scan_at"
+
+#: The topic pass has its OWN stamp and rhythm (decision D6): it re-reads a
+#: 35-day window, so it runs on the slow [wind] topic_refresh_every_s clock
+#: instead of borrowing the symbol scan's stamp.
+KV_TOPIC_SCAN_KEY = "wind_topic_last_scan_at"
+
+#: The temporary watch list (decision D12): ONE kv key holding a JSON list
+#: of {"symbol", "aliases", "added_at", "expires_at", "source"} rows — the
+#: consent module's JSON-in-kv precedent, because kv has no enumeration API
+#: and an overlay is read whole, filtered whole and written whole. Expiry
+#: is judged at read time (briefing's select pattern): no sweeper needed.
+KV_OVERLAY_KEY = "wind_watch_overlay"
 
 _ASCII_RE = re.compile(r"^[\x00-\x7f]+$")
 
@@ -90,6 +103,277 @@ def parse_symbols(wind_cfg):
                 seen.add(n)
                 matchers.append((n, _compile_alias(n)))
         out.append({"symbol": sym, "aliases": matchers})
+    return out
+
+
+def _as_wind_cfg(wind_cfg):
+    """The [wind] dict behind a wind_cfg argument: a plain dict passes
+    through, a config object lends its `.wind`, anything else is empty."""
+    if isinstance(wind_cfg, dict):
+        return wind_cfg
+    if wind_cfg is None:
+        return {}
+    wind_attr = getattr(wind_cfg, "wind", None)
+    return wind_attr if isinstance(wind_attr, dict) else {}
+
+
+def _clean_overlay_rows(data, now_f):
+    """One stored overlay blob -> (valid unexpired rows, dropped_anything).
+
+    A row survives only as a dict with a non-empty symbol and a numeric
+    expires_at in the future; duplicates (by normalized symbol) keep the
+    first. Aliases tolerate the comma-string spelling like config rows do.
+    """
+    rows, seen, dropped = [], set(), False
+    for entry in data or []:
+        if not isinstance(entry, dict):
+            dropped = True
+            continue
+        sym = str(entry.get("symbol") or "").strip()
+        try:
+            expires = float(entry.get("expires_at"))
+        except (TypeError, ValueError):
+            expires = 0.0
+        if not sym or expires <= now_f:
+            dropped = True
+            continue
+        key = normalize_text(sym)
+        if key in seen:
+            dropped = True
+            continue
+        seen.add(key)
+        aliases = entry.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [a for a in aliases.split(",") if a.strip()]
+        elif not isinstance(aliases, (list, tuple)):
+            aliases = []
+        try:
+            added = float(entry.get("added_at") or 0)
+        except (TypeError, ValueError):
+            added = 0.0
+        rows.append({
+            "symbol": sym,
+            "aliases": [str(a).strip() for a in aliases if str(a).strip()],
+            "added_at": added,
+            "expires_at": expires,
+            "source": str(entry.get("source") or "manual").strip()
+                      or "manual"})
+    return rows, dropped
+
+
+def watch_overlay(st, now=None):
+    """The live temporary watch list: stored rows, expired ones lazily
+    filtered AND pruned back to kv when anything was dropped (the write is
+    the tidy-up, never a broadcast — an expired row costs one rewrite the
+    first time anyone looks). A blob that is not a JSON list degrades to
+    an empty list (and is rewritten empty) instead of breaking a scan: one
+    corrupt value must not take the board down with it."""
+    if st is None:
+        return []
+    now_f = float(now or time.time())
+    try:
+        text = st.kv_get(KV_OVERLAY_KEY)
+    except Exception:
+        return []
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        data = None
+    if not isinstance(data, list):
+        rows, dropped = [], True
+    else:
+        rows, dropped = _clean_overlay_rows(data, now_f)
+    if dropped:
+        try:
+            st.kv_set(KV_OVERLAY_KEY, json.dumps(rows, ensure_ascii=False))
+        except Exception:
+            pass
+    return rows
+
+
+def overlay_add(st, symbol, days, aliases=(), source="manual", now=None,
+                cfg=None):
+    """Add one temporary watch row, idempotently.
+
+    Already watching it — in the declared [[wind.symbol]] list (when `cfg`
+    is given) or as an unexpired overlay row — reports `already` honestly
+    and builds no second row; the caller says which of the two it was via
+    `already_in_config` / `already_in_overlay`. Returns
+    {added, already, already_in_config, already_in_overlay, symbol,
+    added_at, expires_at, source, aliases, row}."""
+    sym = str(symbol or "").strip()
+    if not sym:
+        raise ValueError("wind add needs a symbol — say which stock")
+    try:
+        days_f = float(days)
+    except (TypeError, ValueError):
+        raise ValueError(f"--days wants a whole number of days, got {days!r}")
+    if days_f <= 0:
+        raise ValueError("--days must be at least 1 day (0 or negative "
+                         "would expire before it could be watched)")
+    now_f = float(now or time.time())
+    src = str(source or "manual").strip() or "manual"
+    want = normalize_text(sym)
+    if cfg is not None:
+        for row in parse_symbols(_as_wind_cfg(cfg)):
+            if normalize_text(row["symbol"]) == want:
+                return {"added": False, "already": True,
+                        "already_in_config": True,
+                        "already_in_overlay": False,
+                        "symbol": row["symbol"], "added_at": None,
+                        "expires_at": None, "source": src,
+                        "aliases": [n for n, _rx in row["aliases"]],
+                        "row": None}
+    rows = watch_overlay(st, now_f)
+    for row in rows:
+        if normalize_text(row["symbol"]) == want:
+            return {"added": False, "already": True,
+                    "already_in_config": False,
+                    "already_in_overlay": True,
+                    "symbol": row["symbol"],
+                    "added_at": row.get("added_at"),
+                    "expires_at": row.get("expires_at"),
+                    "source": row.get("source") or src,
+                    "aliases": list(row.get("aliases") or []),
+                    "row": row}
+    if isinstance(aliases, str):
+        aliases = [a for a in aliases.split(",") if a.strip()]
+    alias_list, seen_alias = [], set()
+    for alias in aliases or ():
+        text = str(alias).strip()
+        key = normalize_text(text)
+        if text and key not in seen_alias:
+            seen_alias.add(key)
+            alias_list.append(text)
+    row = {"symbol": sym, "aliases": alias_list, "added_at": now_f,
+           "expires_at": now_f + days_f * 86400.0, "source": src}
+    rows.append(row)
+    st.kv_set(KV_OVERLAY_KEY, json.dumps(rows, ensure_ascii=False))
+    return {"added": True, "already": False, "already_in_config": False,
+            "already_in_overlay": False, "symbol": sym,
+            "added_at": now_f, "expires_at": row["expires_at"],
+            "source": src, "aliases": alias_list, "row": row}
+
+
+def effective_symbols(cfg, st, now=None):
+    """THE watched list, one entry point (decision D12): parse_symbols over
+    the declared rows, then overlay rows that are unexpired and not already
+    declared (compared after normalize_text, so `２４５１` meets `2451`).
+    `parse_symbols` itself stays pure and untouched — overlay rows go
+    through it too, so matchers are compiled exactly once, one way."""
+    wind_cfg = _as_wind_cfg(cfg)
+    base = parse_symbols(wind_cfg)
+    if st is None:
+        return base
+    try:
+        rows = watch_overlay(st, now)
+    except Exception:
+        return base
+    if not rows:
+        return base
+    seen = {normalize_text(r["symbol"]) for r in base}
+    extra = [r for r in rows if normalize_text(r["symbol"]) not in seen]
+    if not extra:
+        return base
+    return base + parse_symbols({"symbol": extra})
+
+
+def parse_topic_map(wind_cfg):
+    """`cfg.wind["topic_map"]` rows -> {folded keyword: {keyword, symbols}}.
+
+    The keyword goes through `normalize_text` like every other string in
+    this module, so a declared keyword meets the (already folded) topic
+    tokens half-way. The returned `keyword` keeps the operator's original
+    spelling for display. This table is the ONLY topic->symbol
+    correspondence the core may use (decision D9): a keyword with no row
+    here stays `mapped: False` with `symbols: []`, and the topic order
+    still opens — the core never guesses what a word refers to.
+    """
+    out = {}
+    for row in _as_wind_cfg(wind_cfg).get("topic_map") or []:
+        if not isinstance(row, dict):
+            continue
+        keyword = str(row.get("keyword") or "").strip()
+        if not keyword:
+            continue
+        symbols = row.get("symbols")
+        if isinstance(symbols, str):
+            symbols = [s for s in symbols.split(",") if s.strip()]
+        if not isinstance(symbols, (list, tuple)):
+            symbols = []
+        symbols = [str(s).strip() for s in symbols if str(s).strip()]
+        key = normalize_text(keyword)
+        if key:
+            out[key] = {"keyword": keyword, "symbols": symbols}
+    return out
+
+
+#: Which tokenizer produced a scan's numbers. Written into every scan
+#: result and topic payload so numbers from different tokenizers are never
+#: compared as if they were one series (decision D7).
+TOKENIZER_MODE = "bigram"
+
+#: Small built-in stopword tables (decision D3): counting semantics,
+#: versioned with the code and pinned by tests, not another operator file.
+#: The ASCII side
+#: is function words and URL debris; the CJK side is common grammatical
+#: bigram fragments a character tokenizer cannot length-gate away.
+ASCII_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "https", "http", "com", "www",
+    "this", "that", "are", "was", "were", "you", "your", "have",
+})
+CJK_STOPWORDS = frozenset({
+    "的是", "是的", "了在", "在了", "的了", "了的", "是在", "在的",
+    "和我", "我在", "沒有", "一個", "今天", "什麼", "怎麼", "已經",
+    "還在", "就是", "也是", "不是", "這個", "那個", "都有", "我也",
+})
+STOPWORDS = ASCII_STOPWORDS | CJK_STOPWORDS
+
+#: Continuous-segment splitter for `tokenize`: a CJK run (the range concept
+#: borrowed from shared/humanizer/dedup.py's `_CJK` — rewritten here, that
+#: module's whole-row branch is for similarity, not per-segment counting)
+#: or an ASCII run of letters/digits.
+_TOKEN_SEGMENT_RE = re.compile(
+    r"(?P<cjk>[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+)"
+    r"|(?P<ascii>[a-z0-9]+)")
+
+
+def tokenize(text):
+    """One row's text -> the set of topic tokens it contains (per row, so a
+    word repeated five times in one row still counts once).
+
+    `normalize_text` folds first (fullwidth meets ASCII, case meets case).
+    Then each continuous segment is routed on its own — mixed rows keep
+    both halves: a CJK segment of length >= 2 contributes all its character
+    bigrams, length >= 3 also all trigrams; an ASCII segment contributes
+    its whole [a-z0-9]+ word only at length >= 3 (so codes like `2330` and
+    `tsmc` are in, 1-2 letter debris is out). Tokens on the stopword tables
+    are dropped.
+
+    這個簽名就是日後 jieba 的替換面：same input, same set-of-strings
+    output, and `TOKENIZER_MODE` records which implementation ran — the
+    counting code above this signature never needs to know.
+    """
+    out = set()
+    for m in _TOKEN_SEGMENT_RE.finditer(normalize_text(text)):
+        seg = m.group("cjk")
+        if seg is not None:
+            if len(seg) >= 2:
+                for i in range(len(seg) - 1):
+                    tok = seg[i:i + 2]
+                    if tok not in STOPWORDS:
+                        out.add(tok)
+            if len(seg) >= 3:
+                for i in range(len(seg) - 2):
+                    tok = seg[i:i + 3]
+                    if tok not in STOPWORDS:
+                        out.add(tok)
+            continue
+        word = m.group("ascii") or ""
+        if len(word) >= 3 and word not in STOPWORDS:
+            out.add(word)
     return out
 
 
@@ -233,6 +517,466 @@ def heat_for(symbol, today_row, baseline_counts, wind_cfg):
     return out
 
 
+# ----------------------------------------------------------------- v3 topics
+def _topic_cfg_value(wind_cfg, key, default):
+    """A wind_cfg dial with its default only when the key is absent/None —
+    an explicit 0 (e.g. min_topic_ratio = 0) is an operator choice, not a
+    missing value, so the `or default` idiom must not swallow it."""
+    value = (wind_cfg or {}).get(key, default)
+    return default if value is None else value
+
+
+def _topic_cfg_int(wind_cfg, key, default):
+    try:
+        return int(_topic_cfg_value(wind_cfg, key, default))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _topic_cfg_float(wind_cfg, key, default):
+    try:
+        return float(_topic_cfg_value(wind_cfg, key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _topic_map_hit(topic_map, keyword):
+    """(symbols, mapped) for one token against a parsed topic map. A raw
+    [[wind.topic_map]] row list is parsed on the way in, so callers may pass
+    either `parse_topic_map` output or the config rows."""
+    if not topic_map or not keyword:
+        return [], False
+    if isinstance(topic_map, (list, tuple)):
+        topic_map = parse_topic_map({"topic_map": list(topic_map)})
+    if not isinstance(topic_map, dict):
+        return [], False
+    key = normalize_text(keyword)
+    entry = topic_map.get(key)
+    if entry is None and keyword in topic_map:
+        entry = topic_map[keyword]
+    if entry is None:
+        for k, v in topic_map.items():
+            if normalize_text(k) == key:
+                entry = v
+                break
+    if entry is None:
+        return [], False
+    if isinstance(entry, dict):
+        symbols = entry.get("symbols") or []
+    elif isinstance(entry, str):
+        symbols = [s for s in entry.split(",") if s.strip()]
+    elif isinstance(entry, (list, tuple)):
+        symbols = list(entry)
+    else:
+        symbols = []
+    return [str(s).strip() for s in symbols if str(s).strip()], True
+
+
+def topic_heat(keyword, recent_by_day, baseline_daily_counts,
+               second_pass_stats, wind_cfg, topic_map):
+    """One topic token's verdict, shaped exactly like `heat_for`'s output
+    (with `keyword` in the symbol's place) plus `recent_days` (how many
+    distinct recent-window days the token actually appeared on), `symbols`
+    and `mapped` from the declared topic map.
+
+    Rising needs ALL THREE gates (decision D3/D4): other-author rows in the
+    recent window >= min_topic_events, ratio >= min_topic_ratio, and
+    distinct other authors >= min_topic_authors. The ratio is the recent
+    DAILY MEAN over (baseline daily mean + 1) — a 6-row topic in a 7-day
+    window is less than one row a day, and must not read as a multiple.
+
+    The baseline mean is over ALL baseline days, missing days counting 0:
+    `baseline_daily_counts` is one count per calendar baseline day (the
+    scan materialises the zeros), because "nobody mentioned this topic,
+    most days" is precisely the baseline, and averaging only over days the
+    topic appeared on would inflate every quiet topic's history. An empty
+    baseline sequence is honestly `no_baseline` — never flagged, mirroring
+    `heat_for`. `recent_by_day` may be a {day: count} mapping, a sequence
+    of daily counts, or a bare recent total.
+    """
+    wind_cfg = _as_wind_cfg(wind_cfg)
+    # recent totals/coverage -------------------------------------------------
+    if isinstance(recent_by_day, dict):
+        recent_counts = [int(v or 0) for v in recent_by_day.values()]
+    elif isinstance(recent_by_day, (int, float)):
+        recent_counts = [int(recent_by_day)] if recent_by_day else []
+    elif isinstance(recent_by_day, (list, tuple)):
+        recent_counts = [int(v or 0) for v in recent_by_day]
+    else:
+        recent_counts = []
+    events_n = sum(recent_counts)
+    recent_days = sum(1 for v in recent_counts if v > 0)
+    # second-pass evidence (other authors only; self_n rides beside) -------
+    stats = second_pass_stats or {}
+
+    def _stat_count(*names):
+        for name in names:
+            if name in stats and stats[name] is not None:
+                value = stats[name]
+                if isinstance(value, (set, frozenset, list, tuple, dict)):
+                    return len(value)
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    authors_n = _stat_count("authors_n", "authors")
+    containers_n = _stat_count("containers_n", "containers",
+                                "container_counts")
+    comments_n = _stat_count("comments_n")
+    self_n = _stat_count("self_n")
+    hot_containers = list(stats.get("hot_containers") or [])
+    if not hot_containers and isinstance(stats.get("container_counts"),
+                                          dict):
+        ranked = sorted(stats["container_counts"].items(),
+                        key=lambda kv: (-int(kv[1] or 0), _cid_key(kv[0])))
+        hot_containers = [cid for cid, _n in ranked[:2]]
+    samples = stats.get("samples")
+    if samples is None:
+        samples = stats.get("sample_ids") or []
+    samples = list(samples or [])
+    # baseline: ALL days (see docstring). A {day: count} mapping has no
+    # length of its own when zero days are omitted, so its denominator is
+    # the configured baseline window; a sequence carries its days itself.
+    no_baseline = False
+    baseline_mean = None
+    ratio = None
+    baseline_days = 0
+    if isinstance(baseline_daily_counts, dict):
+        counts = [int(v or 0) for v in baseline_daily_counts.values()]
+        denom = _topic_cfg_int(wind_cfg, "topic_baseline_days", len(counts))
+        if not counts and denom <= 0:
+            no_baseline = True
+        elif denom > 0:
+            baseline_days = int(denom)
+            baseline_mean = sum(counts) / float(denom)
+        else:
+            no_baseline = True
+    else:
+        counts = [int(v or 0) for v in (baseline_daily_counts or [])]
+        if not counts:
+            no_baseline = True
+        else:
+            baseline_days = len(counts)
+            baseline_mean = sum(counts) / float(len(counts))
+    symbols, mapped = _topic_map_hit(topic_map, keyword)
+    out = {"keyword": keyword, "events_n": int(events_n),
+           "comments_n": int(comments_n), "authors_n": int(authors_n),
+           "containers_n": int(containers_n), "self_n": int(self_n),
+           "hot_containers": hot_containers, "samples": samples,
+           "recent_days": int(recent_days),
+           "baseline_days": int(baseline_days),
+           "baseline_mean": (round(baseline_mean, 2)
+                             if baseline_mean is not None else None),
+           "ratio": None, "rising": False, "no_baseline": bool(no_baseline),
+           "symbols": symbols, "mapped": bool(mapped)}
+    if no_baseline:
+        return out
+    recent_window = _topic_cfg_int(wind_cfg, "topic_recent_days", 7)
+    if recent_window <= 0:
+        recent_window = 7
+    raw_ratio = (events_n / float(recent_window)) / (baseline_mean + 1.0)
+    out["ratio"] = round(raw_ratio, 2)
+    out["rising"] = bool(
+        events_n >= _topic_cfg_int(wind_cfg, "min_topic_events", 5)
+        and raw_ratio >= _topic_cfg_float(wind_cfg, "min_topic_ratio", 2.0)
+        and authors_n >= _topic_cfg_int(wind_cfg, "min_topic_authors", 3))
+    return out
+
+
+def scan_topic_rows(rows, wind_cfg, self_norms, now, tz):
+    """Pure two-pass topic count: stored rows -> candidate topic tokens.
+
+    Rows are `st.wind_events` dicts (id, kind, author_norm, text, ts,
+    container_id). Windows are calendar days in `tz` (the `day_str` rule): the
+    recent window is the last `topic_recent_days` days including today;
+    the baseline is the `topic_baseline_days` days before that. A row with
+    ts <= 0 joins `unknown_ts` only — never a window, never a guess.
+
+    Pass one counts, per tokenized row (tokens de-duplicated within the
+    row), (token, day) other-author row frequencies plus each token's
+    recent-window self-row count; self rows never enter the other-author
+    frequencies, authors, containers or samples (the v2 self split). A
+    token becomes a candidate when its recent total reaches
+    `min_topic_events` AND it appeared on >= 2 distinct recent days — no
+    author or ratio gate yet, because pass one deliberately does not keep
+    per-token author sets (that memory is unbounded over the vocabulary).
+    Pass two re-scans the in-memory rows for candidate tokens only and
+    collects authors, containers, comments and samples (the scan_events
+    sample rule, max 3) for `topic_heat`.
+
+    Returns {"candidates": [...rising first, then -events_n, then keyword],
+    "scanned_rows": n, "unknown_ts": n, "tokenizer": TOKENIZER_MODE}.
+    Candidates are pre-truncation: the board cut (topic_max_board) happens
+    where the payload is assembled, not in this pure count.
+    """
+    wind_cfg = _as_wind_cfg(wind_cfg)
+    rows = list(rows or [])
+    now_f = float(now or time.time())
+    tz = tz or ""
+    today = day_str(now_f, tz)
+    recent_days_cfg = max(1, _topic_cfg_int(wind_cfg, "topic_recent_days", 7))
+    baseline_days_cfg = max(0, _topic_cfg_int(wind_cfg, "topic_baseline_days",
+                                              28))
+    recent_day_list = [_shift_day(today, -back)
+                       for back in range(recent_days_cfg - 1, -1, -1)]
+    baseline_day_list = [_shift_day(today, -back)
+                         for back in range(recent_days_cfg
+                                           + baseline_days_cfg - 1,
+                                           recent_days_cfg - 1, -1)]
+    recent_set = set(recent_day_list)
+    baseline_set = set(baseline_day_list)
+    self_raw = {str(x) for x in (self_norms or ())}
+    self_norm_set = {norm_name(x) for x in self_raw}
+    self_norm_set.discard("")
+
+    def _is_self(author_norm):
+        a = str(author_norm or "")
+        return a in self_raw or norm_name(a) in self_norm_set
+
+    def _row_day(row):
+        try:
+            ts = float(row.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts <= 0:
+            return ts, None
+        return ts, _day_of(ts, tz)
+
+    # ---- pass one: (token, day) frequencies + recent self counts --------
+    counts = Counter()
+    self_recent = Counter()
+    unknown_ts = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        _ts, day = _row_day(row)
+        if day is None:
+            unknown_ts += 1
+            continue
+        if day not in recent_set and day not in baseline_set:
+            continue
+        tokens = tokenize(row.get("text") or "")
+        if not tokens:
+            continue
+        if _is_self(row.get("author_norm") or ""):
+            if day in recent_set:
+                for tok in tokens:
+                    self_recent[tok] += 1
+            continue
+        for tok in tokens:
+            counts[(tok, day)] += 1
+    # ---- candidate gate: recent volume + >= 2 distinct recent days ------
+    min_events = _topic_cfg_int(wind_cfg, "min_topic_events", 5)
+    recent_by_token = {}
+    for (tok, day), n in counts.items():
+        if day in recent_set:
+            recent_by_token.setdefault(tok, {})[day] = n
+    candidate_tokens = []
+    for tok, by_day in recent_by_token.items():
+        total = sum(by_day.values())
+        coverage = sum(1 for v in by_day.values() if v > 0)
+        if total >= min_events and coverage >= 2:
+            candidate_tokens.append(tok)
+    candidate_set = set(candidate_tokens)
+    # ---- pass two: evidence for candidates only --------------------------
+    evidence = {tok: {"comments_n": 0, "authors": set(),
+                      "container_counts": Counter(), "samples": [],
+                      "_last_ts": -1.0}
+                for tok in candidate_tokens}
+    if candidate_set:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ts, day = _row_day(row)
+            if day is None or day not in recent_set:
+                continue
+            if _is_self(row.get("author_norm") or ""):
+                continue
+            hits = tokenize(row.get("text") or "") & candidate_set
+            if not hits:
+                continue
+            is_comment = str(row.get("kind") or "") not in ("post", "")
+            author = str(row.get("author_norm") or "") or "?"
+            cid = row.get("container_id")
+            try:
+                eid = int(row.get("id") or 0)
+            except (TypeError, ValueError):
+                eid = 0
+            for tok in hits:
+                ev = evidence[tok]
+                if is_comment:
+                    ev["comments_n"] += 1
+                ev["authors"].add(author)
+                if cid:
+                    ev["container_counts"][cid] += 1
+                # scan_events' sample rule verbatim: newest ids first,
+                # distinct, at most 3.
+                if len(ev["samples"]) < 3 or ts > ev["_last_ts"]:
+                    pair = (float(ts), eid)
+                    if pair[1] and pair not in ev["samples"]:
+                        ev["samples"].append(pair)
+                        ev["samples"].sort(key=lambda p: -p[0])
+                        ev["samples"] = ev["samples"][:3]
+                        ev["_last_ts"] = ev["samples"][0][0]
+    topic_map = parse_topic_map(wind_cfg)
+    candidates = []
+    for tok in candidate_tokens:
+        ev = evidence[tok]
+        ranked = sorted(ev["container_counts"].items(),
+                        key=lambda kv: (-kv[1], _cid_key(kv[0])))
+        second = {
+            "comments_n": int(ev["comments_n"]),
+            "authors_n": len(ev["authors"]),
+            "containers_n": len(ev["container_counts"]),
+            "container_counts": dict(ev["container_counts"]),
+            "hot_containers": [cid for cid, _n in ranked[:2]],
+            "samples": [i for _t, i in ev["samples"]],
+            "self_n": int(self_recent.get(tok, 0)),
+        }
+        recent_by_day = {day: recent_by_token[tok][day]
+                         for day in recent_day_list
+                         if recent_by_token[tok].get(day)}
+        baseline_daily = [counts.get((tok, day), 0)
+                          for day in baseline_day_list]
+        candidates.append(topic_heat(tok, recent_by_day, baseline_daily,
+                                     second, wind_cfg, topic_map))
+    candidates.sort(key=lambda r: (not r["rising"], -r["events_n"],
+                                   r["keyword"]))
+    return {"candidates": candidates, "scanned_rows": len(rows),
+            "unknown_ts": unknown_ts, "tokenizer": TOKENIZER_MODE}
+
+
+#: The wind_topic order's fixed note (its discipline sentence is not
+#: negotiable wording): the numbers are the tool's, the topic->stock
+#: correspondence is the reader's judgement, and answering sends nothing.
+_TOPIC_ORDER_NOTE = (
+    "話題熱度數字與樣本 event id 都在這裡；數字是工具算的，"
+    "話題與股票的對應關係是你的判讀。回答 --reason 記判讀；"
+    "要盯就 @PROG@ wind add <股票>。回答本身不發送任何東西。")
+
+
+def scan_topics_if_due(cfg, st, wind_cfg, now=None, force=False):
+    """The topic pass on its own slow clock (decision D6), mirroring
+    `scan_if_due`'s contract: stamp the attempt BEFORE scanning, swallow
+    every failure into the returned dict. Off (`topic_scan` false) is a
+    value, not an error, and stamps nothing."""
+    # Tolerate the (cfg, st, now, wind_cfg) call order as well: the two
+    # middle arguments are unambiguous by type (seconds vs. config table).
+    if isinstance(wind_cfg, (int, float)):
+        stamp = wind_cfg
+        wind_cfg = now if isinstance(now, dict) else _wind_cfg_of(cfg)
+        now = stamp
+    if wind_cfg is None:
+        wind_cfg = _wind_cfg_of(cfg)
+    wind_cfg = _as_wind_cfg(wind_cfg)
+    if not wind_cfg.get("topic_scan"):
+        return {"enabled": False, "scanned": False, "skipped": "off"}
+    now_f = float(now or time.time())
+    every = _topic_cfg_float(wind_cfg, "topic_refresh_every_s", 21600.0)
+    last = st.kv_float(KV_TOPIC_SCAN_KEY, 0.0)
+    if not force and every > 0 and now_f - last < every:
+        return {"enabled": True, "scanned": False, "skipped": "not due",
+                "next_due_s": round(every - (now_f - last), 1)}
+    st.kv_set(KV_TOPIC_SCAN_KEY, str(now_f))
+    try:
+        recent_days_cfg = max(1, _topic_cfg_int(wind_cfg,
+                                                 "topic_recent_days", 7))
+        baseline_days_cfg = max(0, _topic_cfg_int(wind_cfg,
+                                                   "topic_baseline_days", 28))
+        cut = now_f - (recent_days_cfg + baseline_days_cfg) * 86400.0
+        rows = st.wind_events(cut)
+        try:
+            self_norms = st.self_author_norms()
+        except Exception:
+            self_norms = ()
+        tz = getattr(st, "tz", "") or ""
+        try:
+            today = st.today_str(now_f)
+        except Exception:
+            today = day_str(now_f, tz)
+        result = scan_topic_rows(rows, wind_cfg, self_norms, now_f, tz)
+        candidates = result["candidates"]
+        max_board = _topic_cfg_int(wind_cfg, "topic_max_board", 12)
+        board = candidates[:max_board] if max_board > 0 else candidates
+        rising = [c["keyword"] for c in candidates if c.get("rising")]
+        out = {"enabled": True, "scanned": True, "day": today,
+               "scanned_rows": result["scanned_rows"],
+               "unknown_ts": result["unknown_ts"],
+               "tokenizer": result["tokenizer"],
+               "candidates": candidates, "topics": board,
+               "rising": rising}
+        if rising:
+            oid, created = flow.open_wind_topic(st, cfg, {
+                "day": today,
+                "window": {"recent_days": recent_days_cfg,
+                           "baseline_days": baseline_days_cfg},
+                "scanned_rows": result["scanned_rows"],
+                "unknown_ts": result["unknown_ts"],
+                "tokenizer": TOKENIZER_MODE,
+                "note": _TOPIC_ORDER_NOTE,
+                "topics": board})
+            out["order_id"] = oid
+            out["order_created"] = created
+        if wind_cfg.get("auto_watch"):
+            # D13, after the topic order: rising AND mapped only — the
+            # declared topic_map is the sole correspondence the core may
+            # act on, so an unmapped rising topic stays a human judgement
+            # (`wind add` by hand). Off = this block never runs, writes
+            # nothing, and leaves no `auto_watch` key (關了無痕).
+            auto_results = []
+            try:
+                days = _topic_cfg_int(wind_cfg, "auto_watch_days", 14)
+                seen, wanted = set(), []
+                for cand in candidates:
+                    if not (cand.get("rising") and cand.get("mapped")):
+                        continue
+                    for sym in cand.get("symbols") or []:
+                        text = str(sym).strip()
+                        norm = normalize_text(text)
+                        if text and norm not in seen:
+                            seen.add(norm)
+                            wanted.append(text)
+                for sym in wanted:
+                    try:
+                        res = overlay_add(st, sym, days,
+                                          source="discovery", now=now_f,
+                                          cfg=wind_cfg)
+                        auto_results.append({
+                            "symbol": sym,
+                            "added": bool(res.get("added")),
+                            "already": bool(res.get("already")),
+                            "status": ("added" if res.get("added")
+                                       else "already"),
+                            "expires_at": res.get("expires_at"),
+                            "source": res.get("source")})
+                    except Exception as e:
+                        auto_results.append({
+                            "symbol": sym, "added": False,
+                            "already": False,
+                            "error": f"{type(e).__name__}: {e}"[:300]})
+            except Exception as e:      # never fail the topic order
+                auto_results.append({
+                    "symbol": "", "added": False, "already": False,
+                    "error": f"{type(e).__name__}: {e}"[:300]})
+            out["auto_watch"] = auto_results
+        if rising and wind_cfg.get("judgment_research"):
+            # D15 twin of the symbol pass: after auto_watch, one question
+            # per topic order per day over the rising board's samples.
+            try:
+                rising_topics = [t for t in board if t.get("rising")]
+                out["judgment"] = _queue_judgment_ask(
+                    cfg, st, out.get("order_id"),
+                    _topic_judgment_question(rising_topics), today)
+            except Exception as e:
+                out["judgment"] = {"error": f"{type(e).__name__}: {e}"[:300]}
+        return out
+    except Exception as e:            # the briefing contract, verbatim
+        return {"enabled": True, "scanned": False,
+                "error": f"{type(e).__name__}: {e}"[:300]}
+
+
 def scan_if_due(cfg, st, now=None, force=False):
     """Round hook (briefing's pattern): scan at most every
     [wind] refresh_every_s, stamp the attempt BEFORE scanning, and swallow
@@ -241,21 +985,42 @@ def scan_if_due(cfg, st, now=None, force=False):
     if not wind_cfg.get("enabled", False):
         return {"enabled": False, "scanned": False, "skipped": "off"}
     now = float(now or time.time())
+
+    def _with_topic(result):
+        # v3 topic tail: after the symbol scan completes (even when it
+        # skipped for having no symbols — discovery needs no declared
+        # list), its own try, its own stamp/clock inside
+        # scan_topics_if_due. The result nests under out["topic"], NEVER a
+        # new round top-level key (MODE_C_KEYS). Knob off: no "topic" key
+        # at all, and no topic stamp is written.
+        if wind_cfg.get("topic_scan"):
+            try:
+                result["topic"] = scan_topics_if_due(
+                    cfg, st, wind_cfg, now, force=force)
+            except Exception as e:
+                result["topic"] = {"enabled": True, "scanned": False,
+                                   "error": f"{type(e).__name__}: {e}"[:300]}
+        return result
+
     every = float(wind_cfg.get("refresh_every_s", 3600.0) or 0.0)
     last = st.kv_float(KV_SCAN_KEY, 0.0)
     if not force and every > 0 and now - last < every:
-        return {"enabled": True, "scanned": False, "skipped": "not due",
-                "next_due_s": round(every - (now - last), 1)}
+        # The symbol clock is not due, but the topic clock is independent
+        # (D6): it may still be due inside this same call.
+        return _with_topic({"enabled": True, "scanned": False,
+                            "skipped": "not due",
+                            "next_due_s": round(every - (now - last), 1)})
     st.kv_set(KV_SCAN_KEY, str(now))
     try:
-        return _scan(cfg, st, wind_cfg, now)
+        out = _scan(cfg, st, wind_cfg, now)
     except Exception as e:            # the briefing contract, verbatim
         return {"enabled": True, "scanned": False,
                 "error": f"{type(e).__name__}: {e}"[:300]}
+    return _with_topic(out)
 
 
 def _scan(cfg, st, wind_cfg, now):
-    symbols = parse_symbols(wind_cfg)
+    symbols = effective_symbols(wind_cfg, st, now=now)
     if not symbols:
         return {"enabled": True, "scanned": False,
                 "skipped": "no [[wind.symbol]] configured"}
@@ -307,6 +1072,16 @@ def _scan(cfg, st, wind_cfg, now):
             "symbols": board})
         out["order_id"] = oid
         out["order_created"] = created
+    if rising and wind_cfg.get("judgment_research"):
+        # D15, after the order is opened/refreshed: one templated question
+        # per order per day (the first rising row carries the samples);
+        # a broken queue is a line in `judgment`, never a failed scan.
+        try:
+            out["judgment"] = _queue_judgment_ask(
+                cfg, st, out.get("order_id"),
+                _symbol_judgment_question(rising[0]), today)
+        except Exception as e:
+            out["judgment"] = {"error": f"{type(e).__name__}: {e}"[:300]}
     if rising and wind_cfg.get("auto_research"):
         queued, errors = _queue_wind_research(
             cfg, st, [r["symbol"] for r in rising], today)
@@ -320,6 +1095,108 @@ def _scan(cfg, st, wind_cfg, now):
             out["prices"] = {"synced": 0,
                              "errors": [f"{type(e).__name__}: {e}"[:300]]}
     return out
+
+
+def _sample_ids_text(ids):
+    """Sample event ids as `e1、e2`, or the honest `無樣本` when a board row
+    carried none — the templated research question is still queued then,
+    and says so instead of inventing examples."""
+    out, seen = [], set()
+    for raw in ids or []:
+        try:
+            eid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if eid and eid not in seen:
+            seen.add(eid)
+            out.append(f"e{eid}")
+    return "、".join(out) if out else "無樣本"
+
+
+def _symbol_judgment_question(row):
+    """The D15 symbol-order template, one deterministic Chinese sentence:
+    the samples are named by event id so the research queue (and a reader
+    of the question) can trace exactly what is being judged."""
+    sym = str((row or {}).get("symbol") or "")
+    return (f"這些樣本（{_sample_ids_text((row or {}).get('samples'))}）的"
+            f"討論顯示的是 {sym} 的真話題，還是同名誤入的雜訊？"
+            f"請給出證據。")
+
+
+def _topic_judgment_question(topics):
+    """The D15 topic-order template: what are these samples discussing,
+    and which stocks might they concern — evidence and confidence, never
+    a bare guess."""
+    ids = []
+    for topic in topics or []:
+        ids.extend((topic or {}).get("samples") or [])
+    return (f"以下樣本（event id {_sample_ids_text(ids)}）在討論什麼？"
+            f"可能關聯到哪些股票？請給出證據與信心。")
+
+
+def _queue_judgment_ask(cfg, st, oid, question, today):
+    """Queue the D15 judgement question for one order, at most one per
+    order per day (kv `wind_judge_<oid>_<today>`, auto_research's dedupe).
+
+    Returns an info dict and never raises: success reads
+    {judgment_ask, order_id}; an already-queued-today hit reads
+    {skipped, judgment_ask, order_id} and re-stamps the id into a payload
+    a refresh may have overwritten; any failure reads {error: ...} and
+    stamps NOTHING, so the next scan the same day may retry — the stamp
+    is written only after the id is safely on the order. The answer, when
+    research later produces one, closes nothing and sends nothing: it is
+    displayed on the order as an outside viewpoint."""
+    if not oid:
+        return {"error": "no open order to attach the research question to"}
+    key = f"wind_judge_{oid}_{today}"
+    try:
+        existing = st.kv_get(key)
+    except Exception:
+        existing = ""
+    if existing:
+        try:
+            rid = int(existing)
+        except (TypeError, ValueError):
+            rid = existing
+        try:
+            order = st.order(oid)
+            if order:
+                payload = dict(order.get("payload") or {})
+                if payload.get("judgment_ask") != rid:
+                    payload["judgment_ask"] = rid
+                    st.reopen_order(
+                        oid, payload, int(order.get("attempt") or 1),
+                        order.get("style_hint") or "")
+        except Exception:
+            pass
+        return {"skipped": "already queued today", "judgment_ask": rid,
+                "order_id": oid}
+    try:
+        res = research.ask(cfg, question, tag="wind")
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:300]}
+    raw_id = (res or {}).get("id") if isinstance(res, dict) else res
+    try:
+        rid = int(raw_id)
+    except (TypeError, ValueError):
+        return {"error": "research.ask returned no order id"}
+    try:
+        order = st.order(oid)
+        if not order:
+            return {"error": f"order {oid} disappeared before the "
+                             f"research id could be attached"}
+        payload = dict(order.get("payload") or {})
+        payload["judgment_ask"] = rid
+        st.reopen_order(oid, payload, int(order.get("attempt") or 1),
+                        order.get("style_hint") or "")
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:300]}
+    try:
+        st.kv_set(key, str(rid))
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:300],
+                "judgment_ask": rid, "order_id": oid}
+    return {"judgment_ask": rid, "order_id": oid}
 
 
 def _queue_wind_research(cfg, st, rising_symbols, today):
@@ -756,7 +1633,7 @@ def sync_prices(cfg, st, days=7, now=None):
     `wind_prices` (display only). No symbols or no price library is an
     honest skip; each symbol fails on its own line in `errors`."""
     wind_cfg = _wind_cfg_of(cfg)
-    symbols = [r["symbol"] for r in parse_symbols(wind_cfg)]
+    symbols = [r["symbol"] for r in effective_symbols(wind_cfg, st, now=now)]
     if not symbols:
         return {"synced": 0, "skipped": "no [[wind.symbol]] configured"}
     source, why = _price_source()

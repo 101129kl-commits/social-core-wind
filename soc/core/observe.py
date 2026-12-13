@@ -626,6 +626,68 @@ def digest_text(cfg, st, readers=None, pacer=None):
     unack = len(notify.pending(st))
     if unack:
         lines.append(f"  {unack} notification(s) not yet delivered/acked")
+    # 風向段 (v3 雷達日報): pure reads of the open wind / wind_topic orders
+    # — no scan is triggered here (a digest must never stamp a scan), and
+    # the whole section is absent when wind is off or nothing is rising,
+    # so a quiet day's digest stays exactly the digest it was.
+    try:
+        wind_cfg = getattr(cfg, "wind", None) or {}
+        if isinstance(wind_cfg, dict) and wind_cfg.get("enabled"):
+            from . import wind as wind_mod
+
+            def _open_payload(kind):
+                try:
+                    rows = st.orders(kind=kind, status="open", limit=1) \
+                        or []
+                except Exception:
+                    return {}
+                outer = rows[0] if rows else {}
+                inner = outer.get("payload") if isinstance(outer, dict) \
+                    else {}
+                return inner if isinstance(inner, dict) else {}
+
+            board = _open_payload("wind").get("symbols") or []
+            rising_syms = [r for r in board
+                           if isinstance(r, dict) and r.get("rising")]
+            topic_rows = _open_payload("wind_topic").get("topics") or []
+            rising_topics = [t for t in topic_rows
+                             if isinstance(t, dict) and t.get("rising")]
+            by_norm = {}
+            for r in board:
+                if isinstance(r, dict) and r.get("symbol"):
+                    by_norm.setdefault(
+                        wind_mod.normalize_text(r.get("symbol")), r)
+            holding_rising = []
+            for h in wind_cfg.get("holding") or []:
+                if not isinstance(h, dict):
+                    continue
+                src = by_norm.get(
+                    wind_mod.normalize_text(h.get("symbol") or ""))
+                if src and src.get("rising"):
+                    holding_rising.append(
+                        str(h.get("label") or "").strip()
+                        or str(h.get("symbol") or ""))
+            if rising_syms or rising_topics or holding_rising:
+                lines.append("  風向（wind）:")
+                if rising_syms:
+                    names = [str(r.get("symbol")) for r in rising_syms[:3]]
+                    lines.append(
+                        f"    升溫符號: {'、'.join(names)}"
+                        f"（共 {len(rising_syms)} 個）")
+                if rising_topics:
+                    kws = [str(t.get("keyword"))
+                           for t in rising_topics[:3]]
+                    lines.append(
+                        f"    升溫話題: {len(rising_topics)} 個"
+                        f"（{'、'.join(kws)}）")
+                pending_n = int(drafts.get("pending", 0) or 0) + \
+                    int(drafts.get("needs_human", 0) or 0)
+                lines.append(f"    待審草稿: {pending_n} 筆")
+                if holding_rising:
+                    lines.append(
+                        f"    部位升溫: {'、'.join(holding_rising)}")
+    except Exception:
+        pass
     return "\n".join(lines)
 
 
