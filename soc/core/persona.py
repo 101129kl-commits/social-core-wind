@@ -219,7 +219,8 @@ def write_persona(path, fields):
 
 
 def render_gen_prompt(p, event, container=None, notable_status="unknown",
-                      style_prompt="", attempt=1, style_hint="", briefing=""):
+                      style_prompt="", attempt=1, style_hint="", briefing="",
+                      wind=""):
     voice = p.get("voice", {}) or {}
     stance = p.get("stance_map", {}) or {}
     ev = event or {}
@@ -278,6 +279,11 @@ def render_gen_prompt(p, event, container=None, notable_status="unknown",
         # briefing.prompt_block. It goes last-but-one so the humanizer rules
         # that forbid links/markdown still have the final word on shape.
         lines.append(str(briefing).strip())
+    if wind:
+        # Wind's own labelled counts (wind.background_block carries its own
+        # discipline sentence and hard cap), placed with the briefing so the
+        # humanizer rules still have the final word on shape.
+        lines.append(str(wind).strip())
     lines.append(HUMANIZER_RULES.replace("{comment}", noun["comment"]))
     if attempt > 1 and style_hint:
         lines.append(f"(第 {attempt} 次嘗試) {style_hint}")

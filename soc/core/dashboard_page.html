@@ -1120,7 +1120,7 @@ function renderWindShow(box, d) {
   const tableEl = document.createElement('table'); tableEl.className = 'tbl';
   const thead = document.createElement('thead');
   const hr = document.createElement('tr');
-  for (const h of ['symbol', '今日', '留言', '作者', '板', '基線', '倍數', '升溫']) hr.appendChild(el('th', null, h));
+  for (const h of ['symbol', '今日', '留言', '作者', '板', '我家', '基線', '倍數', '升溫', '熱區']) hr.appendChild(el('th', null, h));
   thead.appendChild(hr); tableEl.appendChild(thead);
   const tbody = document.createElement('tbody');
   for (const r of rows) {
@@ -1130,9 +1130,11 @@ function renderWindShow(box, d) {
     tr.appendChild(el('td', null, String(r.comments_n == null ? '?' : r.comments_n)));
     tr.appendChild(el('td', null, String(r.authors_n == null ? '?' : r.authors_n)));
     tr.appendChild(el('td', null, String(r.containers_n == null ? '?' : r.containers_n)));
+    tr.appendChild(el('td', null, String(r.self_n == null ? 0 : r.self_n)));
     tr.appendChild(el('td', 'muted', r.no_baseline ? '無歷史' : String(r.baseline_mean == null ? '?' : r.baseline_mean)));
     tr.appendChild(el('td', null, r.ratio == null ? '—' : String(r.ratio)));
     tr.appendChild(el('td', r.rising ? 'bad' : 'muted', r.rising ? 'RISING' : ''));
+    tr.appendChild(el('td', null, r.rising ? (r.hot_containers || []).map(function (cid) { return 'c' + cid; }).join(' ') : ''));
     tbody.appendChild(tr);
   }
   tableEl.appendChild(tbody); wrap.appendChild(tableEl);

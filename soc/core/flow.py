@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from . import (briefing as briefing_mod, gate as gate_mod, humanize,
                notables, notify, persona,
                refusals)
-from .providers.base import NeedsHuman, Target
+from .providers.base import NeedsHuman, Target, WriteUnsupported
 from .util import norm_name, trunc
 
 ORDER_KINDS = ("triage", "gen", "notables", "risk", "wind")
@@ -107,6 +107,10 @@ def gen_payload(st, cfg, event, container=None, order=None,
     pid, pdata, problems = persona.active_persona(cfg, st)
     ev = dict(event or {})
     brief_text, brief_items = briefing_mod.for_prompt(cfg, st)
+    # wind.py imports flow at its top, so the reverse edge must be resolved
+    # here, inside the function, never at module load.
+    from . import wind as wind_mod
+    wtext, witems = wind_mod.background_block(cfg, st)
     p = {
         "order_id": (order or {}).get("id"),
         "event_id": ev.get("id"),
@@ -142,6 +146,10 @@ def gen_payload(st, cfg, event, container=None, order=None,
         "briefing_items": [{"source": i["source"],
                             "title": briefing_mod.no_urls(i["title"]),
                             "age_h": i["age_h"]} for i in brief_items],
+        # Same audit rule as briefing: what the prompt used rides in the
+        # payload too, so `tasks --json` can show what the brain was told.
+        "wind": wtext,
+        "wind_items": witems,
         "prompt": "",
     }
     if pdata:
@@ -150,7 +158,7 @@ def gen_payload(st, cfg, event, container=None, order=None,
             "unknown",
             style_prompt=humanize.style_prompt(cfg, cfg.identity),
             attempt=int(p["attempt"] or 1), style_hint=p["style_hint"],
-            briefing=brief_text)
+            briefing=brief_text, wind=wtext)
     else:
         p["prompt"] = "no active persona — run `@PROG@ persona use <preset>`"
     return p
@@ -199,8 +207,8 @@ def _answer_with(kind):
             "gen": '--text "the comment"',   # noqa: Q000
             "notables": "--notable-status + --evidence",
             "risk": "--reason (what you did about it)",
-            "wind": '--reason (your read of the counts; the core does '
-                    "nothing either way)"}.get(kind, "")
+            "wind": '--reason "你的判讀"；要主動發言加 --text "..." '
+                    "[--target <url 或容器 key>]"}.get(kind, "")
 
 
 def tasks(st, cfg, kind=None, limit=20):
@@ -280,13 +288,17 @@ def order_line(p, prompt=True):
             line += (f"\n      {r.get('symbol')}: {r.get('events_n')} 討論 "
                      f"({r.get('comments_n')} 回應, {r.get('authors_n')} 作者)"
                      f" · {base}{flag}")
+            if r.get("hot_containers"):
+                line += f"\n        熱區: " + " ".join(
+                    f"c{cid}" for cid in r["hot_containers"])
             if r.get("samples"):
                 line += f"\n        samples: " + " ".join(
                     f"e{i}" for i in (r["samples"][:3]))
         if p.get("unknown_ts"):
             line += f"\n      {p['unknown_ts']} 列沒有時間戳記，未計入任何一日"
-        line += (f"\n      -> @PROG@ answer {oid} --reason \"你的判讀\" "
-                 f"(數字是工具算的；回答本身不發送任何東西)")
+        line += (f"\n      -> @PROG@ answer {oid} --reason \"你的判讀\"；"
+                 f"要主動發言加 --text \"...\" [--target 容器]"
+                 f"（草稿一律等 ok）")
         return line
     return f"[{oid}] {kind.upper()} {p}"
 
@@ -395,7 +407,7 @@ def open_wind(st, cfg, payload):
 # -------------------------------------------------------------------- answer
 def answer(st, cfg, writers, order_id, *, verdict=None, text=None,
            reason="", notable_status="", notable_category="",
-           notable_confidence=0.0, evidence=""):
+           notable_confidence=0.0, evidence="", target=""):
     """One verb for every brain answer. Dispatch on the order's kind."""
     order = st.order(order_id)
     if not order:
@@ -448,10 +460,16 @@ def answer(st, cfg, writers, order_id, *, verdict=None, text=None,
         # opens no gen order and enqueues nothing, because "this symbol is
         # heating up" is not a comment to write — it is context the brain
         # may act on through the normal triage/gate/pacer chain, later.
+        # v2 exception: a --text rides along as a PROACTIVE post draft, and
+        # that draft still waits for a human `ok` like any held draft — the
+        # wind answer itself never sends anything.
         if not reason:
             return R(False, 1, "a wind order needs --reason \"your read\" "
                                "(numbers without a judgement are not an "
                                "answer)")
+        if text is not None and str(text).strip():
+            return answer_wind_post(st, cfg, writers, order, reason, text,
+                                    target)
         st.answer_order(order_id, result=reason)
         mirror(cfg, "task_done", order_id=order_id, kind="wind",
                result=reason[:200])
@@ -459,6 +477,117 @@ def answer(st, cfg, writers, order_id, *, verdict=None, text=None,
                           f"recorded; nothing was sent)",
                  {"result": reason})
     return R(False, 1, f"unknown order kind {kind!r}")
+
+
+def answer_wind_post(st, cfg, writers, order, reason, text, target=""):
+    """A wind answer carrying `--text`: the judgement closes the order, and
+    the text becomes a PROACTIVE post draft (no event behind it) that only
+    ever leaves after a human `@PROG@ ok`. Every refusal here keeps the
+    wind order OPEN — the brain can re-answer with better text or a valid
+    target, and nothing half-decided is recorded as a judgement.
+
+    Checks, in order: the daily frequency gate ([wind]
+    max_self_posts_per_day), target resolution (--target url/container
+    key, else the board's first rising hot container), the text pipeline,
+    then the writers' scope guard, which also fixes the post kind.
+    """
+    from . import wind as wind_mod
+    wind_cfg = getattr(cfg, "wind", None) or {}
+    if isinstance(cfg, dict):
+        wind_cfg = cfg.get("wind") or {}
+    cap = int(wind_cfg.get("max_self_posts_per_day", 2) or 0)
+    if cap > 0:
+        sent_today = wind_mod.self_posts_today(cfg, st)
+        if sent_today >= cap:
+            return R(False, 2,
+                     f"今天已排過 {sent_today} 則主動發言（[wind] "
+                     f"max_self_posts_per_day = {cap}）——先讓話題自己走；"
+                     f"這單保持開著",
+                     {"self_posts_today": sent_today,
+                      "max_self_posts_per_day": cap})
+    wanted = str(target or "").strip()
+    url = ""
+    if wanted:
+        if "://" in wanted:
+            url = wanted
+        else:
+            row = None
+            try:
+                row = st.container_by_key(wanted)
+            except Exception:
+                row = None
+            if row and (row.get("url") or ""):
+                url = str(row["url"])
+            else:
+                # the board prints hot containers as c<id>; accept that
+                # spelling (or a bare numeric id) as a fallback when no
+                # container key matched.
+                cid_text = wanted[1:] if wanted.startswith("c") else wanted
+                if cid_text.isdigit():
+                    try:
+                        by_id = st.container(int(cid_text))
+                    except Exception:
+                        by_id = None
+                    if by_id and (by_id.get("url") or ""):
+                        url = str(by_id["url"])
+    else:
+        payload = order.get("payload") or {}
+        for sym_row in payload.get("symbols") or []:
+            if not isinstance(sym_row, dict):
+                continue
+            if not sym_row.get("rising"):
+                continue
+            hot = sym_row.get("hot_containers") or []
+            if not hot:
+                continue
+            try:
+                container = st.container(hot[0])
+            except Exception:
+                container = None
+            if container and (container.get("url") or ""):
+                url = str(container["url"])
+                break
+    if not url:
+        return R(False, 2,
+                 "沒有可用的發言目標：--target <url 或容器 key>"
+                 "（板上熱區列了 c<id>）；這單保持開著",
+                 {"target": wanted})
+    prepared = humanize.prepare(
+        text, db_path=st.path, identity=cfg.identity,
+        max_chars=int(cfg.gate["max_draft_len"]))
+    if not prepared.ok:
+        return R(False, 2,
+                 "這篇文字過不了 text pipeline: "
+                 + "; ".join(prepared.reasons)
+                 + "（這單保持開著，改一段再答）",
+                 {"reasons": prepared.reasons, "cleaned": prepared.text})
+    try:
+        allowed, key, why = writers.guard(url)
+    except NeedsHuman as e:
+        return R(False, 2, str(e), {"needs_human": str(e), "target": url})
+    if not allowed:
+        return R(False, 2, why, {"target": url, "post_key": key,
+                                 "guard_reason": why})
+    kind = "group_post" if str(key).startswith("group") else "page_post"
+    did = st.add_draft(
+        None, prepared.text, "human",
+        ["wind 單回答附帶的主動發言：一律等 @PROG@ ok"],
+        notify=True, status="pending", url=url, post_kind=kind,
+        post_key=key)
+    notify.queue(
+        st, "pending",
+        f"主動發言 #{did}（{key}）等批准: {prepared.text[:120]} — "
+        f"@PROG@ ok {did} / @PROG@ no {did}", None)
+    st.answer_order(order["id"],
+                    result=reason + f" | post draft #{did} pending")
+    mirror(cfg, "draft_new", draft_id=did, event_id=None, gate="human",
+           reasons=["wind proactive"])
+    mirror(cfg, "task_done", order_id=order["id"], kind="wind",
+           result=reason[:200])
+    return R(True, 0,
+             f"wind order {order['id']} closed；主動發言草稿 #{did} 等 ok"
+             f"（未經 ok 不會進佇列）",
+             {"result": reason, "draft_id": did, "post_kind": kind})
 
 
 def store_notable(st, cfg, name, url, status, category="", confidence=0.0,
@@ -782,7 +911,9 @@ def approve(st, cfg, writers, draft_id, edit=None, force=False):
     # lives (twelve pushes accepted at preview, rejected on submit with `code 4`,
     # one of them already counted in that day's budget), and it is why a refusal
     # here costs an opinion rather than an attempt.
-    kind = _kind_for(event, container)
+    # A proactive post draft (wind v2) carries its intended kind/key on the
+    # row: re-deriving from an empty event would mis-route it as a comment.
+    kind = d.get("post_kind") or _kind_for(event, container)
     blocks, cant = gate_mod.platform_findings(st, cfg, event, prepared.text,
                                               container, kind)
     forced_past = [b["atom"] for b in blocks]
@@ -832,7 +963,8 @@ def approve(st, cfg, writers, draft_id, edit=None, force=False):
                           "place")
     target = Target(url=event.get("url") or d.get("url") or "",
                     external_id=event.get("external_id") or "",
-                    container=(container or {}).get("key") or "",
+                    container=(container or {}).get("key")
+                    or d.get("post_key") or "",
                     marker=" ".join((event.get("text")
                                      or "").split())[:40])
     try:
@@ -841,6 +973,15 @@ def approve(st, cfg, writers, draft_id, edit=None, force=False):
                               event_id=d["event_id"], draft_id=draft_id,
                               approved=True)     # a person decided; see Writers.enqueue
     except NeedsHuman as e:
+        st.set_draft(draft_id, "needs_human", note=str(e))
+        notify.queue(st, "needs_human",
+                     f"Approved draft {draft_id} could not be queued: {e}",
+                     d["event_id"])
+        return R(False, 2, str(e), {"needs_human": str(e)})
+    except WriteUnsupported as e:
+        # e.g. a platform whose writer cannot post at all (PTT post is
+        # NOT_YET): the approval is honest about that instead of faking a
+        # queue entry — draft and trail stay, marked needs_human.
         st.set_draft(draft_id, "needs_human", note=str(e))
         notify.queue(st, "needs_human",
                      f"Approved draft {draft_id} could not be queued: {e}",

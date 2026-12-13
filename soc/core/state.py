@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS drafts(
   reasons TEXT DEFAULT '', notify INTEGER DEFAULT 0, status TEXT,
   action_id INTEGER, author TEXT DEFAULT '', url TEXT DEFAULT '',
   refusal_note TEXT DEFAULT '', created_at REAL, updated_at REAL,
-  note TEXT DEFAULT '');
+  note TEXT DEFAULT '', post_kind TEXT DEFAULT '', post_key TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_dr_status ON drafts(status);
 CREATE TABLE IF NOT EXISTS notables(
   id INTEGER PRIMARY KEY, name TEXT, name_norm TEXT, url TEXT DEFAULT '',
@@ -91,8 +91,13 @@ CREATE TABLE IF NOT EXISTS wind_observations(
   symbol TEXT NOT NULL, day TEXT NOT NULL, events_n INTEGER DEFAULT 0,
   comments_n INTEGER DEFAULT 0, authors_n INTEGER DEFAULT 0,
   containers_n INTEGER DEFAULT 0, sample_json TEXT DEFAULT '[]',
-  scanned_at REAL DEFAULT 0, PRIMARY KEY(symbol, day));
+  scanned_at REAL DEFAULT 0, self_n INTEGER DEFAULT 0,
+  PRIMARY KEY(symbol, day));
 CREATE INDEX IF NOT EXISTS idx_wind_day ON wind_observations(day);
+CREATE TABLE IF NOT EXISTS wind_prices(
+  symbol TEXT NOT NULL, day TEXT NOT NULL, close REAL DEFAULT 0,
+  volume REAL DEFAULT 0, fetched_at REAL DEFAULT 0,
+  PRIMARY KEY(symbol, day));
 """
 
 
@@ -662,21 +667,27 @@ class State:
             "ORDER BY id", (float(ts_cut), float(ts_cut)))
 
     def upsert_wind_obs(self, symbol, day, *, events_n, comments_n,
-                        authors_n, containers_n, samples=(), scanned_at=0.0):
+                        authors_n, containers_n, samples=(), scanned_at=0.0,
+                        self_n=0):
         """One symbol-day, rewritten in place (a re-scan of a recent day
         replaces the older count: it read the same rows plus any that
         arrived since). History is per DAY, not per scan — this is an
-        observation ledger, not an audit log."""
+        observation ledger, not an audit log. `self_n` is the count of
+        rows written by this deployment's own (category=self) authors:
+        counted honestly, kept out of the heat the way the heat is about
+        what OTHER people are saying."""
         self._run(
             "INSERT INTO wind_observations(symbol,day,events_n,comments_n,"
-            "authors_n,containers_n,sample_json,scanned_at) "
-            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(symbol,day) DO UPDATE SET "
+            "authors_n,containers_n,sample_json,scanned_at,self_n) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol,day) DO UPDATE SET "
             "events_n=excluded.events_n, comments_n=excluded.comments_n, "
             "authors_n=excluded.authors_n, containers_n=excluded.containers_n,"
-            " sample_json=excluded.sample_json, scanned_at=excluded.scanned_at",
+            " sample_json=excluded.sample_json, scanned_at=excluded.scanned_at,"
+            " self_n=excluded.self_n",
             (str(symbol), str(day), int(events_n), int(comments_n),
              int(authors_n), int(containers_n),
-             json.dumps(list(samples)[:5]), float(scanned_at)))
+             json.dumps(list(samples)[:5]), float(scanned_at),
+             int(self_n)))
 
     def wind_observations(self, *, symbol="", since_day="", until_day="",
                           limit=1000):
@@ -695,16 +706,74 @@ class State:
         return self._all(sql + " ORDER BY day DESC, symbol LIMIT ?",
                          (*args, int(limit)))
 
+    def upsert_wind_price(self, symbol, day, *, close, volume,
+                          fetched_at=0.0):
+        """One symbol-day of market data, display-only (see wind_prices:
+        heat next to volume, never a decision made from either)."""
+        self._run(
+            "INSERT INTO wind_prices(symbol,day,close,volume,fetched_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(symbol,day) DO UPDATE SET "
+            "close=excluded.close, volume=excluded.volume, "
+            "fetched_at=excluded.fetched_at",
+            (str(symbol), str(day), float(close), float(volume),
+             float(fetched_at)))
+
+    def wind_prices(self, *, symbol="", since_day="", limit=500):
+        sql, args = "SELECT * FROM wind_prices WHERE 1=1", []
+        if symbol:
+            sql += " AND symbol=?"
+            args.append(str(symbol))
+        if since_day:
+            sql += " AND day>=?"
+            args.append(str(since_day))
+        return self._all(sql + " ORDER BY day DESC, symbol LIMIT ?",
+                         (*args, int(limit)))
+
+    def container_by_key(self, key):
+        return self._one("SELECT * FROM containers WHERE key=?", (str(key),))
+
+    def self_author_norms(self):
+        """author_norm values of registered category=self people — wind
+        splits its counts on these so self-talk cannot heat its own board."""
+        try:
+            return {str(r["name_norm"]) for r in self._all(
+                "SELECT DISTINCT name_norm FROM notables "
+                "WHERE category='self' AND name_norm != ''")}
+        except sqlite3.Error:
+            return set()
+
+    def sent_posts(self, ts_cut=0.0):
+        """Successfully sent proactive posts (post-family kinds) newer than
+        ts_cut: created_at + the payload (which carries the text). Dry-run
+        sends are EXCLUDED — their result says `no-send(dry run)`, and a
+        rehearsal never happened. The actions table lives in this same
+        database (the queue is one database) but is owned by the store, so
+        a missing table honestly means "no sends yet", not an error."""
+        try:
+            return self._all(
+                "SELECT id, kind, payload, created_at, result FROM actions"
+                " WHERE status='done' AND kind IN ('group_post','page_post')"
+                " AND created_at>=? AND (result IS NULL"
+                " OR result NOT LIKE 'no-send%') ORDER BY created_at",
+                (float(ts_cut),))
+        except sqlite3.Error:
+            return []
+
     # -------------------------------------------------------------- drafts
     def add_draft(self, event_id, text, gate, reasons, notify, status,
-                  author="", url="", action_id=None):
+                  author="", url="", action_id=None, post_kind="",
+                  post_key=""):
+        """One draft row. `post_kind`/`post_key` are how a proactive post
+        (no triggering event) survives approval: without them `approve`
+        would re-derive the kind from an empty event and mis-route it."""
         now = time.time()
         cur = self._run(
             "INSERT INTO drafts(event_id,text,gate,reasons,notify,status,"
-            "action_id,author,url,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "action_id,author,url,created_at,updated_at,post_kind,post_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (event_id, text, gate, "; ".join(reasons or []),
-             1 if notify else 0, status, action_id, author, url, now, now))
+             1 if notify else 0, status, action_id, author, url, now, now,
+             str(post_kind or ""), str(post_key or "")))
         return cur.lastrowid
 
     def draft(self, did):

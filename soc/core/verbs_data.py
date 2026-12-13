@@ -370,11 +370,14 @@ def _wind_board_lines(cfg, board, scanned_rows=None, unknown_ts=None):
              f"{w['baseline_days']} 天的每日計數"]
     rows = [{"symbol": r.get("symbol"), "今日": r.get("events_n"),
              "回應": r.get("comments_n"), "作者": r.get("authors_n"),
-             "板": r.get("containers_n"),
+             "板": r.get("containers_n"), "我家": r.get("self_n") or 0,
              "基線": ("無歷史" if r.get("no_baseline")
                       else r.get("baseline_mean")),
              "倍數": r.get("ratio"),
-             "升溫": "是" if r.get("rising") else ""}
+             "升溫": "是" if r.get("rising") else "",
+             "熱區": (" ".join(f"c{cid}"
+                               for cid in (r.get("hot_containers") or []))
+                      if r.get("rising") else "")}
             for r in board]
     lines.append(fmt_table(rows) if rows
                  else "(沒有任何被聲明的 [[wind.symbol]])")
@@ -427,6 +430,70 @@ def cmd_wind(app, a):
               + (f" symbol={a.symbol!r}" if a.symbol else ""),
               fmt_table(table) or "(empty: 還沒掃過，或 [wind] 沒開)")
         return 0
+    if a.action == "impact":
+        now = time.time()
+        days = max(3, int(getattr(a, "days", 30) or 30))
+        cut = now - days * 86400
+        symbols = wind.parse_symbols(w)
+        wanted = str(getattr(a, "symbol", "") or "")
+        if wanted:
+            symbols = [s for s in symbols if s["symbol"] == wanted]
+        sent = st.sent_posts(cut)
+        out_symbols = []
+        lines = []
+
+        def _show_val(v):
+            return "—" if v is None else str(v)
+
+        since_day = wind._shift_day(st.today_str(now), -days)
+        for sym in symbols:
+            pdays = wind.post_days_for(sym, sent, st.tz)
+            obs = {r["day"]: r["events_n"] for r in
+                   st.wind_observations(symbol=sym["symbol"],
+                                        since_day=since_day)}
+            rep = wind.impact_for(obs, pdays)
+            out_symbols.append({"symbol": sym["symbol"], "impact": rep})
+            lines.append(
+                f"{sym['symbol']}: 我發言 {rep['n']} 日 "
+                f"{', '.join(pdays) if pdays else '—'}；"
+                f"基線均值 {_show_val(rep.get('baseline_mean'))}；"
+                f"發言前中位數 {_show_val(rep.get('median_before'))}；"
+                f"發言後中位數 {_show_val(rep.get('median_after'))}")
+            for d in rep.get("days") or []:
+                lines.append(
+                    f"  {d['day']}: 前 {_show_val(d.get('before'))} "
+                    f"→ 後 {_show_val(d.get('after'))}")
+            lines.append(f"  {rep['note']}")
+        if not symbols:
+            lines.append("沒有聲明的 [[wind.symbol]]")
+        _show(a, {"symbols": out_symbols, "days": days}, *lines)
+        return 0
+    if a.action == "price":
+        days = int(getattr(a, "days", 7) or 7)
+        lines = []
+        payload = {"symbol": getattr(a, "symbol", "") or "", "days": days}
+        if getattr(a, "sync", False):
+            res = wind.sync_prices(cfg, st, days=days)
+            payload["sync"] = res
+            if res.get("skipped"):
+                lines.append(f"price sync skipped: {res['skipped']}")
+            for err in res.get("errors") or []:
+                lines.append(f"price sync error: {err}")
+            if res.get("synced") is not None and not res.get("skipped"):
+                lines.append(
+                    f"price sync: synced {res.get('synced')} row(s) "
+                    f"via {res.get('source') or '?'}")
+        since_day = wind._shift_day(st.today_str(), -days)
+        rows = wind.price_rows(st, getattr(a, "symbol", "") or "",
+                               since_day=since_day)
+        payload["rows"] = rows
+        display = [{**r, "vol_ratio": ("—" if r.get("vol_ratio") is None
+                                       else r["vol_ratio"])} for r in rows]
+        lines.append(fmt_table(display) if display else
+                     "(wind_prices 是空的：裝 twstock 後跑 wind price "
+                     "--sync，或開 [wind] price_sync)")
+        _show(a, payload, *lines)
+        return 0
     # show: the board from the open order if there is one, else raw today
     order = (st.orders(kind="wind", status="open", limit=1) or [None])[0]
     payload = (order or {}).get("payload") or {}
@@ -435,7 +502,8 @@ def cmd_wind(app, a):
         today = st.today_str()
         board = [{"symbol": r["symbol"], "events_n": r["events_n"],
                   "comments_n": r["comments_n"],
-                  "authors_n": r["authors_n"],
+                  "authors_n": r["authors_n"], "self_n": r.get("self_n") or 0,
+                  "hot_containers": [],
                   "containers_n": r["containers_n"], "no_baseline": True,
                   "samples": []}
                  for r in st.wind_observations(since_day=today)]
@@ -1144,7 +1212,9 @@ def register(sub, common):
 
     wp = sub.add_parser("wind", parents=[common],
                         help="股票話題熱度板：數已存的討論、對比每日基線、"
-                             "開 wind 工作單給大腦判讀（不抓不送）")
+                             "開 wind 工作單給大腦判讀；impact 查自己發言"
+                             "前後的熱度，price 列價格展示欄（價格只展示，"
+                             "不進熱度計算）")
     wsub = wp.add_subparsers(dest="action", required=True)
     nsub(wsub, "show", help="當前的熱度板：升溫數字、基線對比、樣本 event id")
     nsub(wsub, "scan", help="立即重數已存的列（無視 refresh_every_s；"
@@ -1153,6 +1223,17 @@ def register(sub, common):
     p.add_argument("--symbol", default="", help="只看這個股票代號/名稱")
     p.add_argument("--days", type=int, default=14,
                    help="往回列幾天（預設 14）")
+    p = nsub(wsub, "impact", help="自己發言前後的熱度（描述性，非因果）")
+    p.add_argument("--symbol", default="", help="只看這個股票代號/名稱")
+    p.add_argument("--days", type=int, default=30,
+                   help="往回看幾天（預設 30）")
+    p = nsub(wsub, "price", help="價格展示欄：每日收盤/量與量倍數"
+                                "（只展示，不進熱度計算）")
+    p.add_argument("--sync", action="store_true",
+                   help="先抓最近幾天的每日價格寫入帳（缺函式庫時誠實略過）")
+    p.add_argument("--days", type=int, default=7,
+                   help="抓/列幾天（預設 7）")
+    p.add_argument("--symbol", default="", help="只看這個股票代號/名稱")
     wp.set_defaults(func=cmd_wind)
 
     kp = sub.add_parser("knowledge", parents=[common],

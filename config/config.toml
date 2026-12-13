@@ -508,7 +508,9 @@ weight = 1.0
 # 出現的 [[wind.symbol]]：每個符號每日計數（討論、留言、作者數），對比過去
 # baseline_days 天的自身基線；只有「量夠、倍數夠、作者不止一人」同時成立才標
 # 升溫，並開一張 wind 工作單讓外面的大腦判讀（數字的意義由回答決定，核心
-# 不會因升溫發送任何東西）。不抓網頁、不发消息、不做語意判斷。
+# 不會因升溫發送任何東西）。不抓網頁、不发消息、不做語意判斷。回答 wind
+# 單時 `--text` 會產生等你批准的主動發言草稿（`wind impact`／`wind price`
+# 是兩個只讀檢視）。
 #
 # 股票辨識是純字串比對：符號本身加 aliases（簡稱、俗稱）都列出來才數得到；
 # 「統一」「開發金」這類與日常詞重疊的名稱，誤入的列會連同樣本 event id
@@ -521,6 +523,10 @@ weight = 1.0
 # min_events = 3               # 當日至少幾則討論才可能被標升溫
 # min_ratio = 2.0              # 當日 >= ratio x (基線均值 + 1)
 # max_samples = 3              # 每個升溫符號帶幾個樣本 event id（trace eN 看原文）
+# prompt_context = true      # 熱度數字進草稿背景（硬上限 240 字、無連結）
+# max_self_posts_per_day = 2 # 主動發言頻率閘；0 = 不設限
+# auto_research = false      # 升溫時自動排一筆 research ask（共用佇列，找「為什麼變多」）
+# price_sync = false         # 抓日價量當展示欄（需 pip install twstock；缺了誠實跳過）
 #
 # [[wind.symbol]]
 # symbol = "2330"

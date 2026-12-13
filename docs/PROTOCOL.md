@@ -25,7 +25,8 @@
 4. **熱度掃描 (wind)**（`[wind] enabled` 才跑，預設 off）：重數已存 events
    裡 `[[wind.symbol]]` 的每日討論量，對比自身基線；有升溫就開（或刷新）
    一張全域 `wind` 工作單。只讀本機 DB、失敗只記一筆，不影響這一輪；
-   排程節律與失敗契約比照 briefing。
+   排程節律與失敗契約比照 briefing。`auto_research`／`price_sync` 開啟時，
+   掃描會順帶排一筆調查／抓一次展示用的日價量，失敗只記一筆。
 5. **過期**：超過 `[gate] reply_window_h` 的事件連同工作單一起關掉。
 6. **排水 (drain)**：pacer 送出到期的動作。沒有東西到期就**回傳**
    `waiting_for`，不在輪裡睡覺。
@@ -210,8 +211,13 @@ render 出來的 `prompt`、`persona`、`goal`、`notable_status`，以及
 年齡；不含 URL）。prompt 每次讀取都重新 render，所以批量回答中途改
 persona、goal 或背景，下一題就會看到。`wind` 單的 payload 是掃描當下的
 熱度板（`symbols`：每符號每日計數、基線、倍數、升溫旗標、樣本 event id），
-掃一次刷新一次、不逐讀重算；回答只要 `--reason` 記判讀，核心不因回答
-做任何事——要發文仍走 triage→gen→gate→pacer 正路。
+掃一次刷新一次、不逐讀重算；回答仍只要 `--reason` 記判讀。另可附
+`--text "..."`（可同時用 `--target <url 或容器 key>` 指定容器）產生一則
+主動發言草稿：草稿狀態一律是 `pending`，等操作者 `ok` 才進佇列，
+未經 `ok` 不進佇列；consent dry-run 時照樣只演練，不會真的送出。
+`[wind] max_self_posts_per_day` 是頻率閘：超過上限只擋這次發言，
+wind 單保持開著。PTT 的主動發言會被 writer 誠實擋下（`post` 尚未
+實作），不會假裝送出。
 
 prompt 會大聲說出平台的名詞：「你看到一則 {post}（來自 {place}）」、
 「只輸出 {comment} 本身」。這些字由 `packs.nouns()` 回答，也就是由

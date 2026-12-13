@@ -173,13 +173,21 @@ prompt 已經包含事件、container、notables 記錄、persona 與背景；�
 `--notable-status` ＋`--evidence`）、`risk`（你做了什麼：`--reason`）、
 `wind`（股票話題熱度板：讀每符號的討論量/基線/升溫旗標，`--reason` 記
 你的判讀就好——數字的意義归你，核心不因回答發送任何東西；誤入的同名詞
-靠 payload 裡的樣本 event id `trace eN` 查原文）。
+靠 payload 裡的樣本 event id `trace eN` 查原文；要參與可附 `--text` 產生
+等 `ok` 的主動發言草稿，板上熱區列的 `c<id>` 可當 `--target`）。
 
 **`gen` 工作單：角色帶入交給子代理。** 內容是「用 persona 的身分寫一則
 回覆」。如果環境允許子代理，就派一個去做角色帶入與草稿：給它 persona、
 goal、事件、背景與輸出契約，讓它寫；你負責檢查（長度、禁忌、像不像本人）
 再 `answer --text`。子代理只是分工，不是第二個決策者：閘門、同意與節奏
 仍在核心。
+
+**回答 wind 單的兩步**：先 `--reason` 記判讀（真話題還是同名誤入，
+用 payload 的樣本 `trace eN` 查原文）；決定要參與才加 `--text`——
+文字會過 humanizer 與平台規則、變成等你 `ok` 的草稿，核心絕不
+自動發。措辭紅線在自己腦子裡：不給目標價、不保證漲跌、有部位就
+講清楚。`wind impact` 的數字是描述性的（發言前一日是安慰劑），
+n 小別解讀。
 
 ## 不是建議的規則
 

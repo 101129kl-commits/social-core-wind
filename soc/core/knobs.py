@@ -619,6 +619,28 @@ TABLE = {
         "max_samples": k(INT, "how many example event ids per symbol ride in "
                               "the order payload (`@PROG@ trace e<id>` reads "
                               "them)", False, WIND_MOD, "events"),
+        "prompt_context": k(BOOL, "on = a rising/watched symbol's numbers go "
+                                  "into every gen prompt as a labelled "
+                                  "background block (hard cap 240 chars, no "
+                                  "links); the drafting brain sees today's "
+                                  "heat without being told what to think",
+                            False, WIND_MOD),
+        "max_self_posts_per_day": k(INT, "how many proactive posts you may "
+                                         "queue per day before wind refuses "
+                                         "another (0 = no limit); repeat "
+                                         "posting is how platforms demote "
+                                         "you and how regulators read 製造熱度",
+                                    False, WIND_MOD, "posts"),
+        "auto_research": k(BOOL, "on = each rising symbol queues one "
+                                 "`research ask` per day (the shared "
+                                 "machine queue) so the brain can find out "
+                                 "WHY the topic heated up; the scan survives "
+                                 "a broken queue", False, WIND_MOD),
+        "price_sync": k(BOOL, "on = after a scan, try to fetch daily close/"
+                              "volume into wind_prices for display next to "
+                              "the heat rows; needs the optional twstock/"
+                              "yfinance import and says so honestly when it "
+                              "is missing", False, WIND_MOD),
     },
     "read": {p: k(PROVIDER, "which provider reads this purpose; no silent "
                             "fallback — if it cannot do the purpose, doctor "

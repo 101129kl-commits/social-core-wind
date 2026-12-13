@@ -99,6 +99,11 @@ DEFAULT_RESEARCH_ENDPOINTS = [
 DEFAULT_WIND = {"enabled": False, "refresh_every_s": 3600.0,
                 "lookback_days": 7, "baseline_days": 28,
                 "min_events": 3, "min_ratio": 2.0, "max_samples": 3,
+                # v2 (docs/wind/plan-v2.md): numbers next to the drafting
+                # brain; the proactive-speech frequency gate (0 = off); the
+                # two opt-in network helpers, each its own honest failure.
+                "prompt_context": True, "max_self_posts_per_day": 2,
+                "auto_research": False, "price_sync": False,
                 "symbol": []}
 
 BRIEFING_SOURCE_KEYS = ("name", "kind", "url", "path", "weight", "enabled",
@@ -370,10 +375,13 @@ def _wind_settings(raw):
                           f"(known: {sorted(known)})")
     out = dict(DEFAULT_WIND)
     out["enabled"] = _toml_bool(raw.get("enabled", out["enabled"]))
+    for key in ("prompt_context", "auto_research", "price_sync"):
+        out[key] = _toml_bool(raw.get(key, out[key]))
     for key, integer, minimum in (
             ("refresh_every_s", False, 0.0), ("lookback_days", True, 1),
             ("baseline_days", True, 2), ("min_events", True, 1),
-            ("min_ratio", False, 1.0), ("max_samples", True, 1)):
+            ("min_ratio", False, 1.0), ("max_samples", True, 1),
+            ("max_self_posts_per_day", True, 0)):
         out[key] = _briefing_number(key, raw.get(key, out[key]),
                                     integer=integer, minimum=minimum)
     out["symbol"] = _wind_symbols(raw)
